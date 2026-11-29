@@ -2,6 +2,37 @@
 
 Updated: **29 November 2026** (Europe/London).
 
+## Disposable Compose restore rehearsal — 29 November 2026
+
+An isolated Compose project on Docker Engine 29.9.2 exposed a fresh-start race:
+API and worker imported `mcp_server` together and both tried to initialize and
+seed the same new Chroma volume. One process encountered a missing HNSW segment
+and its `/ready` stayed at 503. Startup now holds a shared file lock in
+`app_data` across Chroma client creation, first-seed check and seeding.
+
+The rehearsal used separate `aca-restore-*` containers, networks and volumes,
+test-only authentication, and no published port. All writers were stopped
+before copying `app_data`, `chroma_data`, `terraform_workdirs`,
+`runner_control` and `runner_credentials` together. Fifteen paths across
+those five areas matched the stopped source, private host backup and restored
+volumes by SHA-256 content, mode and owner. Replacement API, worker and runner
+containers started on the restored volumes. API `/ready`, login/session,
+worker readiness and authenticated runner readiness returned 200. A real
+filtered Chroma query returned `aws-s3-security` from the five restored
+documents. A separate new API and worker pair started concurrently on empty
+volumes and both reached readiness with the lock change.
+Focused knowledge, restore, process and HTTP regressions passed locally
+(35 tests). All disposable Compose containers, volumes and private backup
+files were removed after the rehearsal.
+
+The rehearsal used a test-only backend image containing current source over
+the locally available November dependency image. A full fresh backend image
+build was cancelled after it began downloading large CUDA dependency wheels.
+The runner was the locally available November image. This rehearsal verified
+volume ownership, backup/restore and service startup. It did not exercise a
+production runner ledger with a saved approved plan or an interrupted real
+apply. Those remain part of the full P0.2 acceptance gate.
+
 ## Step 10 candidate verification — 29 November 2026
 
 The first Step 10 candidate is based on roadmap commit `9351bf2`.

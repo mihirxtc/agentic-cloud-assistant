@@ -586,15 +586,19 @@ async def rollback_execution(
 
 
 try:
-    from rag.knowledge_base import knowledge_base
-    from rag.rag_service import query_knowledge_base
+    from filelock import FileLock
+    from services.storage import data_directory
+    startup_dir = data_directory()
+    startup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # A fresh Compose stack imports this module in both API and worker.
+    # Serialize Chroma client creation and first seed across those processes.
+    with FileLock(str(startup_dir / 'chroma-startup.lock'), timeout=300):
+        from rag.knowledge_base import knowledge_base
+        from rag.rag_service import query_knowledge_base
+        if knowledge_base.get_document_count() == 0:
+            from rag.seed_knowledge import seed_all
+            seed_all()
     _RAG_AVAILABLE = True
-    # Auto-seed default AWS security docs the very first time the collection is
-    # empty (e.g. fresh chroma_db/).  Skipped on every subsequent start once
-    # any document exists, so user-added docs are never overwritten.
-    if knowledge_base.get_document_count() == 0:
-        from rag.seed_knowledge import seed_all
-        seed_all()
 except Exception:
     _RAG_AVAILABLE = False
     logging.getLogger(__name__).exception("Knowledge base initialization failed; /ready will report unavailable")
