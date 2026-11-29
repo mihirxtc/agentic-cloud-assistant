@@ -8,6 +8,10 @@ The first Step 10 candidate is based on roadmap commit `9351bf2`.
 Worker diagnostics now tolerate structured job statuses. The vector-store CI
 job checks that Chroma imports before it runs the recovery tests.
 
+All five GitHub Actions jobs passed on candidate commit `5a5745c`. The run
+covered the backend, frontend, Chromium workflows, real vector store and
+Terraform container isolation. [CI run 46317450546](https://github.com/mihirxtc/agentic-cloud-assistant/actions/runs/46317450546)
+
 | Local check | Result |
 | --- | --- |
 | Python 3.11.16, locked test dependencies plus constrained Chroma 1.5.7, `python -m pip check` | Passed in a fresh temporary environment |
