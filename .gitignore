@@ -62,3 +62,7 @@ backend/runner/config.json
 
 # Local development launcher logs and process lock
 .dev/
+
+# Browser acceptance artifacts (may include authenticated test screens)
+frontend/test-results/
+frontend/playwright-report/

@@ -173,7 +173,10 @@ def test_reconcile_only_reviewed_terminal_evidence(queued, monkeypatch):
         queued[0].reconcile_action(proposal['execution_id'], evidence['evidence_digest'])
     fresh = queued[0].inspect_interrupted_action(proposal['execution_id'])
     assert queued[0].reconcile_action(proposal['execution_id'], fresh['evidence_digest'])['status'] == 'complete'
-    assert queue.get(job['job_id'])['status'] == 'complete'
+    completed = queue.get(job['job_id'])
+    assert completed['status'] == 'complete'
+    assert completed.get('error') is None
+    assert completed['events'][-1]['stage'] == 'Completion reconciled'
     with queued[2]._connection() as db:
         assert db.execute('SELECT * FROM action_locks').fetchall() == []
 

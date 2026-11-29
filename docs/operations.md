@@ -788,3 +788,161 @@ report, and incomplete billing data is not sent to a model for a fabricated summ
 API semantics: [Chroma collection query/filter interface](https://github.com/chroma-core/chroma/blob/main/chromadb/api/models/Collection.py)
 and [AWS GetCostAndUsage](https://docs.aws.amazon.com/aws-cost-management/latest/APIReference/API_GetCostAndUsage.html).
 No live billing request or cloud mutation was made during these tests.
+
+## Step 10 workflow verification and worker diagnostics
+
+The default offline backend suite now includes `tests/test_workflow.py` and
+`tests/test_diagnostics.py`. Run it using the pinned test dependencies:
+
+```bash
+cd backend
+python -m pytest
+# Focus on the new workflow and diagnostic boundary:
+python -m pytest tests/test_workflow.py tests/test_diagnostics.py
+```
+
+The workflow tests exercise HTTP browser login, CSRF, registered tool wrappers,
+real AWS scanner/assessment code, persistent jobs, the worker, review digests and
+the action executor. AWS credential verification and SDK responses are replaced
+with in-memory fakes; Terraform uses the existing fake runner transport. The
+fixture uses temporary storage and prohibits external socket connections.
+
+Coverage includes public IPv4/IPv6 ingress within a port range while preserving
+private sources; persisted session/queued work after reopening the app/store;
+duplicate approval; incomplete scan refusal; changed rules after review; a saved
+Terraform plan with and without artifact tampering; and lost-response uncertainty
+that is not cleared by a clean rescan. These are offline workflow regressions,
+not real browser, AWS, Docker isolation or process/container restart acceptance.
+
+Worker warnings use logger `services.diagnostics`. Each warning includes
+`job_id`, `execution_id` when available, `operation`, `phase` and
+`failure_category` as logging fields, also included in the text message for plain
+console handlers. Phases are `operation`, `heartbeat`, `record_outcome` and
+`outcome`. Exception categories are `aws_identity`, `aws_api`, `timeout`,
+`storage`, `validation` and `internal`. Returned failed/uncertain/invalidated
+action results use `operation_failed`, `outcome_uncertain` and `review_invalidated`.
+
+Find the matching job in Background Jobs or authenticated `GET /jobs/{job_id}`;
+use its execution ID to inspect the review/history. These warnings deliberately
+omit exception messages, tracebacks, SDK response bodies, actor payloads and job
+arguments/results. This boundary covers the added worker warnings, not every
+third-party logger in the process. Existing job results and protected backups
+can still contain inventory, HCL and model output.
+
+An `outcome_uncertain` warning does not authorize a retry. Follow the existing
+inspection/reconciliation procedure. A clear rescan alone does not establish
+that the original remote operation ended; pending locks must be preserved.
+
+### Process restart and cold-restore rehearsal
+
+The default suite also includes `tests/test_process_recovery.py`. To run only
+this acceptance boundary:
+
+```bash
+cd backend
+python -m pytest tests/test_process_recovery.py -v
+```
+
+These tests need local loopback sockets and permission to start child processes.
+They launch the production HTTP app under Uvicorn and the production worker loop
+in separate Python interpreters, then stop and replace those processes. Every
+child gets a restricted test environment, bypasses dotenv loading and refuses
+non-loopback outbound connections. Test-only adapters replace AWS identity, the
+knowledge-base interface and runner transport; there is no production flag that
+enables these adapters. Logs and storage live under pytest's temporary directory.
+
+The four cases cover:
+
+1. A queued plan and browser session survive a real API restart. A replacement
+   worker executes an approved action; its result and duplicate-approval identity
+   survive another API restart, with one recorded fake runner dispatch.
+2. After all test processes stop, copy all five storage areas together, compare
+   file hashes and preserve credential-file permissions. Restore the backup into
+   a separate directory and verify the original session, review digest and saved
+   plan can complete there while the source database remains awaiting approval.
+3. Remove a saved plan from the restored copy. The executor invalidates the review
+   before dispatch; it does not regenerate or apply an unreviewed replacement.
+4. Kill a worker after the fake runner durably records success but before its
+   response arrives. After confirming process death, the test expires that job's
+   lease in its temporary database to simulate elapsed time. A replacement worker
+   preserves uncertainty and the lock. Cold-copy and restore that state, inspect
+   its saved evidence, then explicitly reconcile without a second dispatch.
+   Successful reconciliation clears the job's previous interruption error so
+   the completed job does not continue displaying a stale failure. It appends a
+   `Completion reconciled` timeline event in the same transaction.
+
+The copied storage areas mirror `app_data`, `chroma_data`,
+`terraform_workdirs`, `runner_control` and `runner_credentials`. The knowledge
+area contains a sentinel rather than an actual vector index, and the runner
+ledger/state use a persistent test adapter. This verifies cross-process SQLite,
+session, queue, review and recovery behavior plus cold file-copy consistency;
+it does not certify real Chroma recovery, Docker volumes/ownership/networking,
+the production runner ledger or AWS execution. No operator storage is opened.
+The file-copy helper is test code, not a production backup utility.
+
+For deployment acceptance, follow the stopped-stack, matching-volume backup
+procedure above in an isolated deployment; verify vector queries, runner identity
+and artifacts before considering a separately reviewed apply. Never shorten a
+production lease or edit job state as these tests do to simulate time. Full
+model/runtime and actual Compose-volume restore verification remain outstanding.
+Any live AWS exercise should have explicit account/region/resource scope and
+reviewed changes.
+
+### Browser and real vector-store acceptance
+
+The frontend has two Playwright workflows in `frontend/e2e/workflow.spec.js`.
+Install the locked frontend and backend test dependencies first. From the project
+root, use an existing Python environment with `backend/requirements-test.txt`:
+
+```bash
+cd frontend
+npx playwright install chromium
+ACA_TEST_PYTHON=/absolute/path/to/test-environment/bin/python npm run test:e2e
+# Alternatively, use an already installed Chromium instead of downloading one:
+ACA_TEST_PYTHON=/absolute/path/to/test-environment/bin/python \
+  ACA_CHROMIUM_PATH=/usr/bin/chromium npm run test:e2e
+```
+
+`ACA_TEST_PYTHON` defaults to the project's `.venv/bin/python`; it must contain
+the test dependencies. The tests reserve loopback port 4173 by default, configurable
+through `ACA_BROWSER_PORT`. They refuse to reuse an existing server. The test-only
+Python harness creates temporary storage, launches the production HTTP app/worker
+with fake AWS identity and runner transport, seeds pending/interrupted actions,
+and starts Vite with its proxy pointed exclusively at that temporary API. It
+does not load operator `.env` files or require AWS/model credentials. Test-only
+credentials are defined in the fixtures and never provision an operator login.
+
+The browser checks incorrect-password feedback, password clearing, session
+restoration after reload, saved review and approval through the actual MCP client,
+logout/revocation, interruption evidence inspection and explicit reconciliation.
+The completed job must have no stale heartbeat error and must show its completion
+event. Tests check for browser JavaScript exceptions and block external HTTP
+requests. Screenshots and failure traces are written under the ignored
+`frontend/test-results/` directory. This is Chromium acceptance of those flows,
+not a complete accessibility audit or a real-cloud/LLM end-to-end test.
+
+For actual Chroma storage acceptance without downloading an embedding model:
+
+```bash
+# From the project root, in the intended test environment:
+python -m pip install -r backend/requirements-test.txt -c backend/requirements.txt chromadb==1.5.7
+cd backend
+python -m pytest tests/test_knowledge.py tests/test_chroma_restore.py
+```
+
+The restore test uses the real pinned Chroma implementation and deterministic
+test embeddings. Separate Python processes seed a vector store, persist a
+document-replacement rollback journal, delete the old chunks and terminate
+abruptly. Only after all writers exit does the test copy/hash-check the storage
+tree, including lock/journal files, and restore it into another directory. A new
+process recovers the previous chunks, replaces the document, and another restart
+verifies the replacement and resource filter. Source and backup hashes must remain
+unchanged throughout restored-copy writes. External connections are prohibited;
+operator data is never opened. This extends real-vector-file recovery coverage,
+but does not test container volume ownership or production embedding quality.
+
+GitHub Actions defines separate `browser` and `vector-store` jobs so the minimal
+offline backend environment can remain lightweight. Browser CI installs the pinned
+Playwright Chromium build; vector-store CI installs Chroma under the runtime
+constraints and runs both acceptance modules. CI configuration is versioned here;
+a local pass does not establish that a remote Actions run has executed.

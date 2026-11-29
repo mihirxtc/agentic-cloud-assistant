@@ -2,7 +2,8 @@
 
 > **Current Baseline (from `status.md`, `to_improve.md`, `docs/operations.md`):**
 > - **Implemented (Steps 1–9):** Locked Python 3.11 / Node 22 dependencies, shared FastAPI + FastMCP HTTP app, SQLite schema v5 + Chroma persistence, PBKDF2-SHA256 operator auth + CSRF + sessions + MCP bearer token, frozen STS AWS identity & account/region pinning, complete/partial/failed scan coverage, SG port-range/CIDR rules, transactional digest-bound approvals + idempotency + separate destroy plans, isolated non-root Docker Terraform runner with strict HCL/resource policy, persistent background jobs + separate worker + reconciliation, and prefiltered RAG + lock/journaled doc replacement + scoped check scoring + UTC MTD/completed-month billing.
-> - **Not Yet Started:** **Step 10** (broadened E2E/integration coverage, log redaction, operational recovery/retention, and controlled sandbox-account validation), legacy test/benchmark updates, macOS local launcher support, frontend bundle optimization, and post-prototype product expansion.
+> - **Step 10 in progress:** The candidate includes offline authenticated workflows, API and worker restart tests, two browser workflows, a real Chroma restore test, and bounded worker diagnostics. See `status.md` for verification results. Centralized log redaction, retention, full Compose restore and controlled sandbox-account validation remain open.
+> - **Other open work:** Legacy test/benchmark updates, macOS local launcher support, frontend bundle optimization, and post-prototype product expansion.
 
 ---
 

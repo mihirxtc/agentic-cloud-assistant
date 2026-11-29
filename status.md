@@ -1,6 +1,138 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **4 November 2026** (Europe/London).
+Updated: **29 November 2026** (Europe/London).
+
+## Step 10 candidate verification — 29 November 2026
+
+The first Step 10 candidate is based on roadmap commit `9351bf2`.
+Worker diagnostics now tolerate structured job statuses. The vector-store CI
+job checks that Chroma imports before it runs the recovery tests.
+
+| Local check | Result |
+| --- | --- |
+| Python 3.11.16, locked test dependencies plus constrained Chroma 1.5.7, `python -m pip check` | Passed in a fresh temporary environment |
+| From backend, `python -m pytest -q` | 358 passed in 154 seconds, including real Chroma and process recovery |
+| `python -m unittest discover -s scripts/tests -v` | 12 passed on Linux |
+| From frontend, `npm test`, `npm run lint`, `npm run build` | Seven test files passed. Lint and build passed on Node 26.13.1. Vite reported a 667.46 kB main bundle. |
+| From frontend, `ACA_TEST_PYTHON=<test-python> npm run test:e2e` | Both Chromium workflows passed |
+| Python compilation, shell syntax checks and `git diff --cached --check` | Passed |
+
+The launcher and browser tests used disposable loopback services. The initial
+launcher run under system Python lacked the project dependencies and socket
+access. Docker Engine 29.9.2 responded to a read-only host check. The five-volume
+Compose restore, production model verification and sandbox AWS acceptance remain open.
+
+## Latest development checkpoint — 14 November 2026
+
+**Steps 1–9 are implemented; Step 10 is now in progress.** The user authorized
+starting development after an explanation of the project state. This checkpoint
+supersedes older “Step 10 has not started” and uncommitted-launcher statements below;
+those sections retain their historical context. Launcher/handoff work was committed
+as `c2819a9` and documentation merged in `579517d` on 12 November.
+
+First Step 10 increment:
+
+- Added seven offline workflow cases through real HTTP authentication/CSRF, MCP
+  tool wrappers, scanners, coverage/scoring, SQLite queue/worker and action executor.
+  AWS credential verification/SDK responses and the Terraform runner are faked;
+  external network connections are blocked by the fixture.
+- Covered scan → assess → review → approve → execute → rescan, preservation of
+  private ingress sources, duplicate approval, audit attribution, logout, and
+  reopening the SQLite store/API while retaining a session and queued action.
+- Covered incomplete scans without remediation, rules changed after review,
+  successful/tampered saved Terraform plans, and a lost AWS mutation response that
+  stays uncertain/locked even when a rescan finds no issue.
+- Added bounded worker warnings for operation/heartbeat/outcome-recording failures,
+  invalidated reviews and failed/uncertain outcomes. Logs carry job/execution IDs,
+  operation, phase and a fixed category; no exception text, traceback, credentials,
+  job arguments/results or actor payload is logged by these warnings. Six diagnostic
+  unit cases and workflow failure assertions verify this boundary.
+- Registered both new test modules in the default offline suite and documented
+  the test boundary and diagnostic categories in docs/operations.md.
+
+Verification on 14 November: **350 backend tests passed, 2 optional real-Chroma
+checks skipped**; all **7 frontend test files** and **12 launcher tests** passed.
+All 94 installed test dependencies are compatible. Python compilation and Git
+whitespace checks passed. Test dependencies were installed in a temporary Python
+3.11 environment at `/tmp/aca-step10-venv`; the application `.venv` was not changed.
+HTTP and loopback launcher checks required running outside the restrictive sandbox;
+the workflow fixtures still prohibit external connections.
+
+Second Step 10 increment adds `tests/test_process_recovery.py` and the test-only
+`tests/process_runtime.py` subprocess adapter. Four cases launch the production
+HTTP app under Uvicorn and the production worker loop in separate interpreters:
+
+- Real API/worker replacement preserves browser sessions, queued plans, reviewed
+  approvals and completion results without duplicate fake-runner dispatch.
+- With every test writer stopped, copy/hash-check all five storage areas together
+  and restore into a separate directory. The original session/digest/plan survive,
+  and executing the restored copy does not mutate the source database or workspace.
+- A missing restored saved plan invalidates the review before dispatch.
+- Kill a worker after the fake runner persists success but before delivery of its
+  response. Replacement-worker recovery retains uncertainty/locks; a cold restore
+  retains that state and explicit evidence-bound reconciliation completes without
+  replay. Lease expiry is simulated only in the temporary test database after the
+  killed process is confirmed dead.
+- The process rehearsal exposed a stale-error bug: reconciliation changed a job
+  to complete but retained its heartbeat-expiry error. Reconciliation now clears
+  that error in the same transaction as successful completion; the restored-job
+  regression asserts a complete result without an error.
+
+Children receive a restricted environment, bypass dotenv loading and reject
+non-loopback connections. Storage is temporary, AWS identity/runner responses are
+faked, and the knowledge volume contains a sentinel rather than a real Chroma
+index. All processes are stopped/reaped by test cleanup. The cold-copy helper
+is test code rather than a deployed backup tool. See docs/operations.md for the
+rehearsal command, coverage and limits.
+
+Second-increment verification on 14 November: final full offline backend suite
+**354 passed, 2 optional real-Chroma checks skipped**. The focused killed-worker
+restore plus existing job regressions also passed (23 cases). Python compilation
+and Git whitespace checks passed. Process tests ran outside the restrictive
+sandbox because they require loopback sockets and subprocesses. No frontend or
+launcher code changed in this increment; their passing results above are from
+the first increment rather than newly repeated checks.
+
+Third Step 10 increment:
+
+- Added Playwright and two Chromium acceptance workflows against a disposable
+  Vite/API/worker stack. They cover login errors/password clearing, session restore
+  after reload, persisted review and approval through the browser MCP client,
+  logout/revocation, outcome inspection and explicit completion reconciliation.
+  External HTTP is blocked and AWS/runner/model boundaries remain test adapters.
+  The browser fixture never loads operator `.env` or provisions a real login.
+- Connected login labels to inputs, announced login errors as alerts, and gave
+  job articles accessible names for keyboard/screen-reader navigation and tests.
+- Screenshot review exposed a missing completion event: a successfully reconciled
+  job still ended its timeline with interruption. Reconciliation now appends a
+  bounded `Completion reconciled` event atomically with status/error updates.
+  Backend and browser regressions assert the final event.
+- Added actual pinned-Chroma cold-copy recovery after an interrupted journaled
+  document replacement. Separate processes verify journal recovery, stale-chunk
+  removal, resource filtering and persistence after restart. Deterministic test
+  embeddings need no downloads; original/backup hashes remain unchanged while
+  the restored store is updated. All 20 knowledge/restore tests passed locally.
+- Added separate browser and vector-store CI jobs and documented local commands.
+  Remote Actions execution is not yet verified. Browser artifacts are ignored.
+
+Third-increment final backend verification: **357 tests passed, no skips**, with
+the real pinned Chroma dependency installed. Third-increment frontend verification:
+**2 Chromium workflows passed**, all seven
+frontend test files passed, lint and production build passed. The existing build
+warning is approximately 667 kB for the main bundle. The temporary Python 3.11
+test environment now includes pinned Chroma and 141 compatible packages. The
+application `.venv` and operator storage/configuration were not changed.
+
+Step 10 remains incomplete: actual Compose-volume/production-runner backup and
+restore, broader legacy integration test modernization and log review, actual
+production embedding/LLM runtime verification, newly configured remote CI checks,
+and a separately scoped sandbox-AWS acceptance exercise remain. Docker daemon
+access was denied on this host both normally and outside the sandbox, so the
+Compose rehearsal could not be performed. Local Chromium acceptance and real
+vector-file recovery do not prove Docker container/volume or live-cloud behavior.
+No live
+AWS/model call, real Terraform execution, deployment, commit or push was performed
+for these increments. The prior commit-review reports remain separate untracked work.
 
 ## Current position
 

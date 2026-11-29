@@ -8,6 +8,7 @@ import uuid
 from services.jobs import Jobs, active_job, operations
 from services.action_identity import actor
 from services.aws_connection import verify_connection, _active_connection
+from services.diagnostics import worker_failure, worker_outcome
 
 
 def run_once(queue=None, owner=None):
@@ -26,7 +27,8 @@ def run_once(queue=None, owner=None):
             try:
                 queue.touch(job['job_id'], owner)
                 queue.worker_heartbeat(owner)
-            except Exception:
+            except Exception as error:
+                worker_failure(job, error, phase='heartbeat')
                 lost.set()
                 return
 
@@ -34,6 +36,8 @@ def run_once(queue=None, owner=None):
         if lost.is_set():
             raise RuntimeError('Worker claim was lost')
         queue.touch(job['job_id'], owner, stage, execution_id)
+        if execution_id:
+            job['execution_id'] = execution_id
 
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
@@ -60,9 +64,11 @@ def run_once(queue=None, owner=None):
             result = {**result, 'aws_identity': connection.identity}
             if result.get('execution_id') and result.get('key_files'):
                 result['key_files'] = [{**key, 'download_path': f"/terraform/keys/{result['execution_id']}/{key['name']}"} for key in result['key_files']]
+        worker_outcome(job, result)
         queue.finish(job['job_id'], owner, result=result)
-    except Exception:
+    except Exception as error:
         # Persist no SDK/model exception text: it can contain credentials or request data.
+        worker_failure(job, error)
         if job['operation'] == '_approved_action':
             try:
                 entry = queue.store.get(job['execution_id'])
@@ -70,8 +76,9 @@ def run_once(queue=None, owner=None):
                     checkpoint('Recording unavailable execution outcome')
                     queue.store.finish_action(entry['execution_id'], 'uncertain', {'error': 'Worker could not establish the execution outcome; reconciliation is required'})
                 queue.finish(job['job_id'], owner, result={'status': 'uncertain', 'execution_id': entry['execution_id']})
-            except Exception:
-                pass  # Expired claims are recovered by the next worker, never replayed.
+            except Exception as recovery_error:
+                # Expired claims are recovered by the next worker, never replayed.
+                worker_failure(job, recovery_error, phase='record_outcome')
         else:
             queue.finish(job['job_id'], owner, error='Background operation failed. Inspect the job and create a new request when safe.')
     finally:
