@@ -1,6 +1,64 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **29 November 2026** (Europe/London).
+Updated: **30 November 2026** (Europe/London).
+
+## Full Docker Compose & production runner-ledger recovery (P0.2) — 30 November 2026
+
+All five GitHub Actions jobs (`backend`, `frontend`, `browser`, `vector-store`,
+`terraform-isolation`) passed on commit `a89f174` (`Serialize fresh Chroma startup
+across API and worker`). [CI run 46325121397](https://github.com/mihirxtc/agentic-cloud-assistant/actions/runs/46325121397)
+
+Added the disposable five-volume rehearsal script `scripts/verify_compose_restore.py`
+and documented the manual stopped-stack backup/restore procedure and rehearsal
+command in `docs/operations.md`. Executed the full rehearsal on Docker Engine 29.9.2
+against locally built images (`aca-restore-backend:candidate` containing `a89f174`,
+`cloudxtc-terraform-runner:latest`, and `aca-terraform-job:step7` at
+`sha256:ab19206e50d88b8861258f926343792db63348cd153a56d78a98703792e44bdd`), leaving
+existing operator containers and volumes untouched and using zero published host
+ports or real AWS calls (an isolated `mock-sts` container served deterministic STS
+identity on the rehearsal network only):
+
+- **Five-volume parity & permissions:** After stopping all source writers, archived
+  and restored `app_data`, `chroma_data`, `terraform_workdirs`, `runner_control`,
+  and `runner_credentials` with `tar --numeric-owner`. All **41 paths** across the
+  five volumes matched byte-for-byte by SHA-256, file mode, UID and GID (`10001:10001`,
+  with `0400` on `runner_credentials/token` and `0600` on SQLite and runner ledger
+  JSON files) across stopped source, private host tar archives and restored volumes.
+  Stopped source volumes and backup tar archives remained byte-identical after
+  restored-stack mutations.
+- **Sessions, readiness & Chroma restore:** Replacement API, worker and runner
+  containers returned HTTP 200 on `/ready`, pre-backup `/auth/session`,
+  `/ready/jobs` and `/ready/terraform`. All six Chroma documents (five seeded plus
+  one rehearsal document added pre-backup) survived restore, and a real filtered
+  `s3` query returned `aws-s3-security` and `rehearsal-restore-note`.
+- **Saved plan & missing plan:** An intact saved approved plan survived restore and
+  passed authenticated production runner `manifest` verification matching SQLite
+  byte-for-byte. Removing `tfplan` from a second workspace in restored
+  `terraform_workdirs` only caused the restored worker to invalidate the review
+  before dispatch (`status: invalidated`) with zero runner dispatches.
+- **Interrupted apply & runner ledger recovery:** An ambiguous runner ledger entry
+  (`dispatched: ["tfplan"]`, `outcomes.tfplan.status: "running"`) reported
+  `recoverable: false`, remained locked in `action_locks`, refused reconciliation,
+  and was rejected by the runner one-shot ledger on replay. A confirmed terminal
+  ledger entry (`outcomes.tfplan.status: "complete"`) passed
+  `inspect_interrupted_action` → `reconcile_action`, cleared the stale worker
+  interruption error, appended `Completion reconciled`, released its target lock
+  without a second dispatch, and continued refusing runner replay.
+- **Concurrent empty-volume startup & container isolation:** A separate fresh API
+  and worker pair started concurrently on empty volumes and reached readiness with
+  five seeded Chroma documents via `chroma-startup.lock`. Local
+  `python -m runner.smoke --image sha256:ab19206e50d88b8861258f926343792db63348cd153a56d78a98703792e44bdd`
+  passed inside `cloudxtc-terraform-runner:latest` with zero AWS credentials. All
+  disposable `aca-restore-*` containers, volumes, networks and host backups were
+  removed after completion.
+
+Remaining limits after P0.2: the rehearsal verified volume ownership, backup/restore,
+Chroma queries, runner ledger invariants and local container isolation without live
+AWS calls; real AWS plan/apply/destroy belongs to `P0.3` (sandbox AWS acceptance),
+production LLM/embedding verification belongs to `P0.4`, and centralized log
+redaction / bounded job-result retention belong to `P1.1`. A full fresh rebuild of
+`backend/Dockerfile` on CPU hosts still downloads large CUDA PyTorch wheels unless
+CPU-only torch wheels are pinned separately.
 
 ## Disposable Compose restore rehearsal — 29 November 2026
 

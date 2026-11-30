@@ -946,3 +946,114 @@ offline backend environment can remain lightweight. Browser CI installs the pinn
 Playwright Chromium build; vector-store CI installs Chroma under the runtime
 constraints and runs both acceptance modules. CI configuration is versioned here;
 a local pass does not establish that a remote Actions run has executed.
+
+### Five-volume Docker Compose backup, restore and runner-ledger rehearsal
+
+For real Compose deployments, always stop every writer before copying or restoring
+volumes. Never use `docker compose down -v`. Preserve numeric UID/GID (`10001:10001`)
+and file permissions (`0400` on `runner_credentials/token`, `0600` on SQLite and
+runner ledger JSON files) by archiving each volume with `tar --numeric-owner`:
+
+```bash
+# 1. Stop all writers (preserve volumes; never pass -v)
+docker compose stop frontend backend job-worker terraform-runner terraform-egress
+
+# 2. Identify the five volume names (adjust project prefix for app_data/chroma_data)
+PROJECT="${COMPOSE_PROJECT_NAME:-$(basename "$PWD" | tr '[:upper:]' '[:lower:]')}"
+BACKUP_DIR="$(mktemp -d -t aca-backup-XXXXXX)"
+chmod 700 "$BACKUP_DIR"
+
+# 3. Archive all five volumes together with numeric ownership and permissions preserved
+for pair in \
+  "app_data:${PROJECT}_app_data" \
+  "chroma_data:${PROJECT}_chroma_data" \
+  "terraform_workdirs:${ACA_WORKSPACE_VOLUME:-agentic-cloud-assistant_terraform_workdirs}" \
+  "runner_control:aca_runner_control" \
+  "runner_credentials:aca_runner_credentials"
+do
+  label="${pair%%:*}"
+  vol="${pair#*:}"
+  docker run --rm --network=none --user 0:0 \
+    --mount "type=volume,source=${vol},target=/vol,readonly" \
+    --entrypoint tar "${PROJECT}-backend:latest" \
+    --numeric-owner -cpf - -C /vol . > "${BACKUP_DIR}/${label}.tar"
+  chmod 600 "${BACKUP_DIR}/${label}.tar"
+done
+sha256sum "${BACKUP_DIR}"/*.tar > "${BACKUP_DIR}/SHA256SUMS"
+chmod 600 "${BACKUP_DIR}/SHA256SUMS"
+```
+
+Store `BACKUP_DIR` as a secret (it contains `runner_credentials/token`, saved plans,
+Terraform state, SSH key artifacts and SQLite job results).
+
+To restore into five empty target volumes (for example on a replacement host or
+isolated recovery stack):
+
+```bash
+# 1. Verify archive checksums before touching any volume
+(cd "$BACKUP_DIR" && sha256sum -c SHA256SUMS)
+
+# 2. Create empty target volumes owned by 10001:10001 and extract with numeric owners
+for pair in \
+  "app_data:${TARGET_APP_DATA}" \
+  "chroma_data:${TARGET_CHROMA_DATA}" \
+  "terraform_workdirs:${TARGET_WORKDIRS}" \
+  "runner_control:${TARGET_RUNNER_CONTROL}" \
+  "runner_credentials:${TARGET_RUNNER_CREDENTIALS}"
+do
+  label="${pair%%:*}"
+  vol="${pair#*:}"
+  docker volume create "$vol"
+  docker run --rm --network=none --user 0:0 \
+    --mount "type=volume,source=${vol},target=/vol" \
+    --entrypoint chown "${PROJECT}-backend:latest" 10001:10001 /vol
+  docker run --rm -i --network=none --user 0:0 \
+    --mount "type=volume,source=${vol},target=/vol" \
+    --entrypoint tar "${PROJECT}-backend:latest" \
+    --numeric-owner -xpf - -C /vol < "${BACKUP_DIR}/${label}.tar"
+done
+
+# 3. Start replacement containers and verify readiness + state
+docker compose up -d
+# Verify:
+# - GET /ready == 200
+# - Existing session or POST /auth/login -> GET /ready/jobs == 200 and GET /ready/terraform == 200
+# - Knowledge base documents and filtered queries return expected results
+# - Awaiting reviews retain their approval digest; uncertain actions remain locked until
+#   inspected (inspect_interrupted_action) and, if confirmed complete, reconciled (reconcile_action)
+```
+
+To run a self-contained disposable rehearsal against locally built images without
+touching operator volumes, `backend/.env`, host ports or real AWS endpoints:
+
+```bash
+python3 scripts/verify_compose_restore.py \
+  --backend-image <backend-image-tag> \
+  --runner-image <runner-image-tag> \
+  --job-image aca-terraform-job:step7
+```
+
+The script boots isolated `aca-restore-<id>-*` containers, networks and volumes with
+a private test-only mock STS container on the internal rehearsal network, verifies
+exact SHA-256/mode/UID/GID parity across all five volumes (source, tar backup and
+restored volumes), and exercises:
+
+1. Pre-backup browser session persistence, `/ready`, `/ready/jobs`, `/ready/terraform`,
+   and real filtered Chroma queries after container and volume replacement.
+2. Intact saved approved plan and runner `manifest` verification after restore.
+3. Missing saved plan (`tfplan` removed from restored `terraform_workdirs` only):
+   worker invalidates the review before dispatch with zero runner dispatches.
+4. Interrupted/ambiguous runner ledger entry (`dispatched: ["tfplan"]`,
+   `outcomes.tfplan.status == "running"`): `inspect_interrupted_action` reports
+   `recoverable: false`, `reconcile_action` leaves the target locked, and direct
+   runner `apply` replay is rejected.
+5. Confirmed terminal runner ledger entry (`dispatched: ["tfplan"]`,
+   `outcomes.tfplan.status == "complete"`): `inspect_interrupted_action` reports
+   `recoverable: true`, `reconcile_action` marks execution and job complete, clears
+   the stale interruption error, appends `Completion reconciled`, releases the lock,
+   and runner replay remains blocked.
+6. Concurrent fresh API and worker startup on empty volumes with `chroma-startup.lock`.
+
+The rehearsal verifies container isolation, five-volume persistence, permissions and
+production runner ledger recovery; live AWS mutations and Terraform apply against
+AWS remain part of the separate sandbox-account acceptance gate (`P0.3`).
