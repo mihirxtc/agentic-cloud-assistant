@@ -54,11 +54,12 @@ identity on the rehearsal network only):
 
 Remaining limits after P0.2: the rehearsal verified volume ownership, backup/restore,
 Chroma queries, runner ledger invariants and local container isolation without live
-AWS calls; real AWS plan/apply/destroy belongs to `P0.3` (sandbox AWS acceptance),
-production LLM/embedding verification belongs to `P0.4`, and centralized log
-redaction / bounded job-result retention belong to `P1.1`. A full fresh rebuild of
-`backend/Dockerfile` on CPU hosts still downloads large CUDA PyTorch wheels unless
-CPU-only torch wheels are pinned separately.
+AWS calls; real AWS plan/apply/destroy belongs to `P0.3` (sandbox AWS acceptance —
+specification prepared in `docs/sandbox-acceptance.md`, live execution awaiting
+operator sandbox account), production LLM/embedding verification belongs to `P0.4`,
+and centralized log redaction / bounded job-result retention belong to `P1.1`. A full
+fresh rebuild of `backend/Dockerfile` on CPU hosts still downloads large CUDA PyTorch
+wheels unless CPU-only torch wheels are pinned separately.
 
 ## Disposable Compose restore rehearsal — 29 November 2026
 
