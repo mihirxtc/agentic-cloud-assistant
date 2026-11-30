@@ -127,12 +127,16 @@ Every option is documented in [backend/.env.example](backend/.env.example).
 ## Tests
 
 ```bash
-cd backend && python -m pytest
-cd frontend && npm run lint && npm test && npm run build
+(cd backend && python -m pytest)
+(cd frontend && npm run lint && npm test && npm run build)
 ```
 
 The tests run offline. They make no AWS or LLM calls. GitHub Actions runs them
 on every push and pull request.
+
+Browser approval/recovery tests and real-Chroma cold-restore checks have separate
+[acceptance instructions](docs/operations.md#browser-and-real-vector-store-acceptance).
+Browser tests start their own disposable API, worker and frontend.
 
 ## Project layout
 

@@ -38,13 +38,13 @@ export default function JobsPanel() {
       <p>Jobs continue when you leave this page. Progress shows actual backend stages; interrupted changes require review.</p>
       {error && <p role="alert">{error}</p>}
       {!jobs.length && <p>No background jobs yet.</p>}
-      {jobs.map((job) => <div key={job.job_id} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
+      {jobs.map((job) => <article key={job.job_id} aria-label={`Job ${job.job_id}`} style={{ borderTop: '1px solid var(--border)', padding: '10px 0' }}>
         <strong>{job.operation === '_approved_action' ? 'Approved infrastructure change' : job.operation.replaceAll('_', ' ')}</strong>
         <div>{job.aws_identity?.account_id} · {job.aws_identity?.region} · {job.status.replaceAll('_', ' ')}</div>
         <div role="status">{job.stage} · {new Date(job.updated_at * 1000).toLocaleString()}</div>
         <button className="aca-btn-ghost small" disabled={busy} onClick={() => act(() => inspect(job))}>View progress and result</button>
         {job.status === 'queued' && <button className="aca-btn-ghost small" disabled={busy} onClick={() => act(async () => { await cancelJob(job.job_id); setJobs((await listJobs()).jobs) })}>Cancel queued job</button>}
-      </div>)}
+      </article>)}
       {selected && <div role="region" aria-label="Job detail" className="aca-summary">
         <strong>{selected.job_id} · {selected.status}</strong>
         {(selected.events || []).map((event, i) => <div key={i}>{new Date(event.at * 1000).toLocaleTimeString()} · {event.stage}</div>)}

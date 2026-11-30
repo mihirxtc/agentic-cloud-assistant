@@ -39,7 +39,7 @@ export default function LoginPage() {
         </div>
 
         {err && (
-          <div style={{
+          <div role="alert" style={{
             background: 'var(--error-dim)', border: '1px solid var(--error)',
             borderRadius: 6, padding: '8px 12px', color: 'var(--error)', fontSize: 12,
           }}>{err}</div>
@@ -47,22 +47,22 @@ export default function LoginPage() {
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div>
-            <label style={{
+            <label htmlFor="login-username" style={{
               display: 'block', fontSize: 11, color: 'var(--text-secondary)',
               letterSpacing: '0.06em', textTransform: 'uppercase', marginBottom: 5,
             }}>Username</label>
             <input
-              className="aca-input" autoFocus autoComplete="username" required disabled={busy}
+              id="login-username" className="aca-input" autoFocus autoComplete="username" required disabled={busy}
               value={username} onChange={(e) => setUsername(e.target.value)}
             />
           </div>
           <div>
-            <label style={{
+            <label htmlFor="login-password" style={{
               display: 'block', fontSize: 11, color: 'var(--text-secondary)',
               letterSpacing: '0.06em', textTransform: 'uppercase', marginBottom: 5,
             }}>Password</label>
             <input
-              className="aca-input" type="password" autoComplete="current-password" required disabled={busy}
+              id="login-password" className="aca-input" type="password" autoComplete="current-password" required disabled={busy}
               value={password} onChange={(e) => setPassword(e.target.value)}
             />
           </div>

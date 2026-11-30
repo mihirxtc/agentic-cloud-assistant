@@ -61,8 +61,10 @@ def reconcile(execution_id, evidence_digest):
         store._save_action(connection, entry, old_status)
         connection.execute('DELETE FROM action_locks WHERE execution_id=?', (execution_id,))
         if job:
-            job.update(status='complete', stage='Completion reconciled', updated_at=time.time(),
+            now = time.time()
+            job.update(status='complete', stage='Completion reconciled', updated_at=now, error=None,
                        result=action_view(entry), reconciliation={'digest': evidence_digest})
+            job['events'] = (job.get('events', []) + [{'at': now, 'stage': job['stage']}])[-100:]
             Jobs.save(connection, job)
         connection.commit()
     return action_view(entry)

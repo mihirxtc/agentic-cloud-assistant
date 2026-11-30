@@ -15,6 +15,24 @@ Default: single operator, Docker Compose, one configured AWS account.
 - [x] 9. Correct filtered RAG retrieval and document replacement; evaluate retrieval; correct health scoring and cost periods. Published as 13523de; see the validation and unrelated local Ollama-test caveat below.
 - [ ] 10. Update integration tests, exercise mocked end-to-end workflow, redact logs, document setup/backups/recovery; verify real changes only in a sandbox account.
 
+Step 10 is **in progress as of 14 November 2026**. The first increment adds
+authenticated offline workflow coverage and bounded worker diagnostics. The
+first-increment verification: 350 backend tests passed, 2 optional Chroma checks skipped; seven
+frontend test files and 12 launcher tests passed. See the latest checkpoint at
+the top of status.md. The second increment adds four real loopback API/worker
+process-restart and cold-file-restore cases, including missing-plan refusal and
+killed-worker outcome reconciliation, with fake external services. It also fixes
+the stale interruption error on successfully reconciled jobs. Final backend
+verification for that increment: **354 passed, 2 optional Chroma checks skipped**.
+The third increment adds two passing Chromium login/review/recovery workflows,
+real-Chroma cold-copy/journal recovery (20 knowledge/restore checks passed),
+accessible login/job semantics, a reconciled-completion timeline event, and
+dedicated browser/vector CI jobs. Actual Compose-volume/runner recovery is blocked
+locally by Docker socket permissions. Production model/runtime, newly configured
+remote CI, broader legacy-test/log review and sandbox-account validation remain;
+the checklist item is deliberately not marked complete. See status.md for the
+latest full-suite result.
+
 ## Acceptance
 Unauthenticated operations blocked; incomplete scans never appear clean; repeated approvals rejected transactionally; isolated Terraform; container replacement preserves data; remediation verified by rescan.
 
