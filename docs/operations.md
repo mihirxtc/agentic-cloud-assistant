@@ -1056,4 +1056,5 @@ restored volumes), and exercises:
 
 The rehearsal verifies container isolation, five-volume persistence, permissions and
 production runner ledger recovery; live AWS mutations and Terraform apply against
-AWS remain part of the separate sandbox-account acceptance gate (`P0.3`).
+AWS remain part of the separate sandbox-account acceptance gate (`P0.3`), detailed
+in [docs/sandbox-acceptance.md](sandbox-acceptance.md).
