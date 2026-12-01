@@ -1,6 +1,7 @@
 """AWS account binding using frozen test credentials; never contact AWS."""
 import asyncio
 from dataclasses import replace
+from datetime import date
 import json
 import sqlite3
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ import pytest
 from botocore.exceptions import ClientError
 from fastapi.testclient import TestClient
 
-from services import aws_connection as aws
+from services import aws_connection as aws, cost_analyzer
 from services.aws_connection import AWSConnection, AWSIdentityError
 
 ACCOUNT = '111111111111'
@@ -123,8 +124,9 @@ def test_expected_browser_account_blocks_before_any_service_call(verified, monke
     value.session.client.assert_not_called()
 
 
-def test_cost_and_inventory_use_the_same_operation_credentials(verified):
+def test_cost_and_inventory_use_the_same_operation_credentials(verified, monkeypatch):
     server, _, value, clients, verifier = verified
+    monkeypatch.setattr(cost_analyzer, 'utc_today', lambda: date(2026, 11, 15))
     result = server.estimate_costs(region=value.region)
     assert result['aws_identity']['account_id'] == ACCOUNT
     assert all(call.kwargs['region_name'] == 'us-east-1' for call in value.session.client.call_args_list)
