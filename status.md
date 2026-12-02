@@ -1,6 +1,30 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **30 November 2026** (Europe/London).
+Updated: **2 December 2026** (Europe/London).
+
+## Sandbox AWS acceptance harness (P0.3 preparation) — 2 December 2026
+
+Added the guided Python/`boto3` P0.3 acceptance harness `scripts/sandbox_acceptance.py`
+and offline unit suite `scripts/tests/test_sandbox_acceptance.py`, and documented its
+workflow in Section 7 of `docs/sandbox-acceptance.md`.
+
+- Supports offline scoped IAM policy / HCL rendering (`render-policies`, `render-hcl`),
+  read-only pre-flight checks (`preflight`), disposable tagged SG setup
+  (`setup-fixture`), guided interactive execution of Cases 1–8 with mandatory human
+  approval prompts (`run`), CloudTrail mutation-count verification
+  (`audit-cloudtrail`), and tag-guarded cleanup (`cleanup`).
+- Enforces non-root STS identity checks, explicit `--confirm-sandbox-account` matching
+  on all mutating commands, runner policy validation of the rendered S3 HCL against
+  `aca-terraform-v1` when `python-hcl2` is installed, and refusal to delete any
+  security group not named `aca-sandbox-disposable-sg` with tag
+  `Purpose=aca-p03-sandbox`.
+- Verified locally with `py_compile`, `git diff --check`, and
+  `./.venv/bin/python -m unittest scripts/tests/test_sandbox_acceptance.py scripts/tests/test_verify_compose_restore.py -v`
+  (**12 passed**; `.venv` on this host lacks `python-hcl2`/`python-dotenv`, so full
+  `runner.policy.validate_source` and `test_dev_scripts.py` checks run in CI).
+- **Remaining P0.3 gate:** All harness tests are offline/mocked; live execution against
+  a dedicated disposable sandbox AWS account (with a $5 Budgets cap, CloudTrail, and
+  scoped IAM role) has not yet been run and remains required to close `P0.3`.
 
 ## Full Docker Compose & production runner-ledger recovery (P0.2) — 30 November 2026
 
