@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from logging.config import dictConfig
 import os
 import sys
 from datetime import datetime, timezone
@@ -13,11 +14,23 @@ from dotenv import load_dotenv
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
+if __name__ == "__main__":
+    from services.logging_config import configure_logging
+
+    configure_logging()
+
 from fastmcp import FastMCP
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 import httpx
 import uvicorn
+
+# FastMCP's Rich traceback handler formats exceptions separately from the
+# standard logging formatter. Send its records through the process handler.
+fastmcp_logger = logging.getLogger("fastmcp")
+for handler in fastmcp_logger.handlers[:]:
+    fastmcp_logger.removeHandler(handler)
+fastmcp_logger.propagate = True
 
 from services.aws_scanner import (
     scan_ec2,
@@ -828,4 +841,6 @@ if __name__ == "__main__":
         print("  File upload  : POST http://localhost:8000/rag/documents/upload")
         print("  Claude Code  : add url http://localhost:8000/mcp to MCP config")
         print("  Claude Desktop: run with --stdio flag instead")
-        uvicorn.run(app, host="0.0.0.0", port=8000)
+        dictConfig(uvicorn.config.LOGGING_CONFIG)
+        configure_logging()
+        uvicorn.run(app, host="0.0.0.0", port=8000, log_config=None)

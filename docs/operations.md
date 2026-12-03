@@ -829,6 +829,12 @@ arguments/results. This boundary covers the added worker warnings, not every
 third-party logger in the process. Existing job results and protected backups
 can still contain inventory, HCL and model output.
 
+The API, worker and Terraform broker redact recognized credential and session
+values in formatted Python logs, including exception tracebacks. Job and
+execution IDs remain visible for troubleshooting. This protection applies to
+the configured process log handlers. Treat raw payloads, subprocess output and
+saved job results as sensitive.
+
 An `outcome_uncertain` warning does not authorize a retry. Follow the existing
 inspection/reconciliation procedure. A clear rescan alone does not establish
 that the original remote operation ended; pending locks must be preserved.

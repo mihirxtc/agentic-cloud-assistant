@@ -9,6 +9,7 @@ from services.jobs import Jobs, active_job, operations
 from services.action_identity import actor
 from services.aws_connection import verify_connection, _active_connection
 from services.diagnostics import worker_failure, worker_outcome
+from services.logging_config import configure_logging
 
 
 def run_once(queue=None, owner=None):
@@ -95,6 +96,10 @@ def run_once(queue=None, owner=None):
 
 
 def main():
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    configure_logging()
     import mcp_server  # Registers the fixed operation allowlist and loads server configuration.
     stop = threading.Event()
     for signum in (signal.SIGTERM, signal.SIGINT):
