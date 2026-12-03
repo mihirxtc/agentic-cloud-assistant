@@ -4,6 +4,7 @@ import fcntl
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -16,6 +17,7 @@ import uuid
 from runner.paths import workspace, workspace_id, read_file, write_file, manifest
 from runner.policy import POLICY_VERSION, VERSIONS, validate_source, server_override, policy_config
 from runner.protocol import validate_request, MAX_OUTPUT, MAX_REQUEST, load_token
+from services.logging_config import configure_logging
 
 
 def digest(value):
@@ -256,12 +258,19 @@ def make_handler(broker, token):
     return Handler
 
 
+class RunnerHTTPServer(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # Route socketserver's default stderr traceback through the log formatter.
+        logging.getLogger(__name__).exception("Runner request failed")
+
+
 def main():
+    configure_logging()
     config = json.loads(Path(os.environ['ACA_RUNNER_CONFIG']).read_text())
     broker = Broker('/workspaces', '/control', os.environ['ACA_JOB_IMAGE'], os.environ['ACA_WORKSPACE_VOLUME'],
                     os.environ['ACA_JOB_NETWORK'], config)
     token = token_from_file('/run/credentials/token')
-    ThreadingHTTPServer(('0.0.0.0', 8090), make_handler(broker, token)).serve_forever()
+    RunnerHTTPServer(('0.0.0.0', 8090), make_handler(broker, token)).serve_forever()
 
 
 if __name__ == '__main__':

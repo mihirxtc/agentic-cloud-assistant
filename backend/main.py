@@ -1,8 +1,10 @@
 """Canonical HTTP entrypoint: uvicorn main:app."""
 
 from dotenv import load_dotenv
+from services.logging_config import configure_logging
 
 load_dotenv()
+configure_logging()
 
 from http_app import create_app
 
