@@ -136,6 +136,12 @@ def create_app():
         ready = Jobs(store).worker_ready()
         return JSONResponse({'ready': ready}, status_code=200 if ready else 503)
 
+    @app.get('/ready/alerts', tags=['Health'])
+    def operational_alerts():
+        from services.alerts import evaluate_alerts
+        report = evaluate_alerts(store)
+        return JSONResponse(report, status_code=503 if report['status'] == 'critical' else 200)
+
     @app.get('/jobs', tags=['Jobs'])
     def list_jobs(limit: int = 50):
         from services.jobs import Jobs

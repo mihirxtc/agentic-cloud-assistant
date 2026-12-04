@@ -1,5 +1,6 @@
 services:
   backend:
+    image: aca-backend:${ACA_RELEASE_VERSION:-v0.10.0-rc1}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -30,6 +31,7 @@ services:
       start_period: 60s
 
   job-worker:
+    image: aca-backend:${ACA_RELEASE_VERSION:-v0.10.0-rc1}
     build:
       context: ./backend
       dockerfile: Dockerfile
@@ -52,8 +54,15 @@ services:
     extra_hosts: ["host.docker.internal:host-gateway"]
     restart: unless-stopped
     stop_grace_period: 10m
+    healthcheck:
+      test: [CMD, python, -c, "import sys; from services.jobs import Jobs; sys.exit(0 if Jobs().worker_ready() else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
 
   terraform-runner:
+    image: aca-terraform-runner:${ACA_RELEASE_VERSION:-v0.10.0-rc1}
     build:
       context: ./backend
       dockerfile: runner/Dockerfile.runner
@@ -85,8 +94,15 @@ services:
     networks: [default, terraform_jobs]
     depends_on: [terraform-egress]
     restart: unless-stopped
+    healthcheck:
+      test: [CMD, python, -c, "import socket; s = socket.create_connection(('127.0.0.1', 8090), 3); s.close()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
   terraform-egress:
+    image: aca-terraform-egress:${ACA_RELEASE_VERSION:-v0.10.0-rc1}
     build:
       context: ./backend
       dockerfile: runner/Dockerfile.egress
@@ -126,6 +142,7 @@ services:
     security_opt: [no-new-privileges:true]
 
   frontend:
+    image: aca-frontend:${ACA_RELEASE_VERSION:-v0.10.0-rc1}
     build:
       context: ./frontend
       dockerfile: Dockerfile
