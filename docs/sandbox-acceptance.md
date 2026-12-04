@@ -288,3 +288,57 @@ aws cloudtrail lookup-events \
 6. Record the dated results in `status.md`: commit SHA, sandbox region (mask or
    keep account ID consistent with your privacy preference), pass/fail per case
    1–8, CloudTrail mutation counts, cleanup confirmation and any defects found.
+
+---
+
+## 7. Guided Python/`boto3` Harness (`scripts/sandbox_acceptance.py`)
+
+If `aws` CLI is not installed (or you want repeatable verification and CloudTrail
+counting), use `scripts/sandbox_acceptance.py` with the project `.venv` Python.
+
+Built-in safety guardrails:
+- `render-policies` and `render-hcl` run 100% offline.
+- Every live AWS command verifies `sts:GetCallerIdentity` matches `--account-id`
+  and rejects `:root` credentials.
+- Every mutating command (`setup-fixture`, `run`, `cleanup`) requires
+  `--confirm-sandbox-account <12-digit>` matching `--account-id`.
+- Every mutating ACA approval (Cases 4, 6 and 7) prints the reviewed `plan_output`
+  and `approval_digest` and waits for interactive human typing of `approve`.
+- `cleanup` deletes a security group **only** if its name is
+  `aca-sandbox-disposable-sg` and it carries tag `Purpose=aca-p03-sandbox`.
+
+```bash
+# 1. Offline: render scoped IAM policies and HCL fixtures
+./.venv/bin/python scripts/sandbox_acceptance.py render-policies \
+  --account-id "$SANDBOX_ACCOUNT_ID" --region "$SANDBOX_REGION"
+
+./.venv/bin/python scripts/sandbox_acceptance.py render-hcl \
+  --account-id "$SANDBOX_ACCOUNT_ID" --region "$SANDBOX_REGION" --variant apply
+
+# 2. Read-only pre-flight (verifies runner/config.json, STS non-root identity, CloudTrail, Budgets, ACA /ready)
+./.venv/bin/python scripts/sandbox_acceptance.py preflight \
+  --account-id "$SANDBOX_ACCOUNT_ID" --region "$SANDBOX_REGION" \
+  --api-url http://127.0.0.1:8000
+
+# 3. Create disposable tagged SG fixture (public + private SSH rules)
+./.venv/bin/python scripts/sandbox_acceptance.py setup-fixture \
+  --account-id "$SANDBOX_ACCOUNT_ID" --region "$SANDBOX_REGION" \
+  --vpc-id "$SANDBOX_VPC_ID" --confirm-sandbox-account "$SANDBOX_ACCOUNT_ID"
+
+# 4. Run guided Cases 1–8 against the live stack (prompts for operator password & each human approval)
+./.venv/bin/python scripts/sandbox_acceptance.py run \
+  --account-id "$SANDBOX_ACCOUNT_ID" --region "$SANDBOX_REGION" \
+  --sg-id "$SANDBOX_SG_ID" --confirm-sandbox-account "$SANDBOX_ACCOUNT_ID" \
+  --api-url http://127.0.0.1:8000 --username operator \
+  --report-out /tmp/aca-p03-report.json
+
+# 5. Audit CloudTrail mutation counts (allow 5–15 min for CloudTrail delivery)
+./.venv/bin/python scripts/sandbox_acceptance.py audit-cloudtrail \
+  --account-id "$SANDBOX_ACCOUNT_ID" --region "$SANDBOX_REGION" \
+  --sg-id "$SANDBOX_SG_ID" --start-time "<started_at_utc_from_report>"
+
+# 6. Delete disposable SG and confirm zero sandbox resources remain
+./.venv/bin/python scripts/sandbox_acceptance.py cleanup \
+  --account-id "$SANDBOX_ACCOUNT_ID" --region "$SANDBOX_REGION" \
+  --sg-id "$SANDBOX_SG_ID" --confirm-sandbox-account "$SANDBOX_ACCOUNT_ID"
+```
