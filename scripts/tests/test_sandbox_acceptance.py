@@ -194,9 +194,13 @@ class GuardrailAndPolicyTests(unittest.TestCase):
 
     def test_runner_config_validation(self):
         mod = load_module()
-        cfg = mod.validate_runner_config()
+        example_cfg = BACKEND_DIR / 'runner' / 'config.example.json'
+        cfg = mod.validate_runner_config(example_cfg)
         self.assertIsNone(cfg['state_backend'])
         with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / 'missing-config.json'
+            with self.assertRaises(mod.AcceptanceError):
+                mod.validate_runner_config(missing)
             bad = Path(tmp) / 'config.json'
             bad.write_text(json.dumps({'resource_policy': {'authorized_targets': {'aws_s3_bucket': ['x']}, 'allowed_amis': [], 'admin_cidrs': []}, 'state_backend': None}))
             with self.assertRaises(mod.AcceptanceError):
