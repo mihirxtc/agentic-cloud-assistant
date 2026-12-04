@@ -1,0 +1,47 @@
+# Example HTTPS reverse-proxy overlay for single-operator deployments (P1.2).
+#
+# Usage:
+#   export ACA_DOMAIN=aca.example.com
+#   export ACA_RELEASE_VERSION=v0.10.0-rc1
+#   # In backend/.env set:
+#   #   ACA_ALLOWED_ORIGINS=https://aca.example.com
+#   #   ACA_COOKIE_SECURE=true
+#   #   DEBUG=false
+#   docker compose -f docker-compose.yml -f docker-compose.https.example.yml up -d
+#
+# Terminates TLS on ports 80/443 via pinned Caddy and removes direct HTTP host
+# port binding from the internal frontend container.
+
+services:
+  frontend:
+    ports: !reset []
+    expose: ["80"]
+
+  https-proxy:
+    image: caddy:2.10.2-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    command:
+      - caddy
+      - reverse-proxy
+      - --from
+      - ${ACA_DOMAIN:?Set ACA_DOMAIN to your HTTPS hostname}
+      - --to
+      - http://frontend:80
+      - --header-down
+      - "Strict-Transport-Security: max-age=31536000; includeSubDomains"
+    volumes:
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      frontend:
+        condition: service_started
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  caddy_data:
+  caddy_config:

@@ -2,6 +2,42 @@
 
 Updated: **4 December 2026** (Europe/London).
 
+## Repeatable deployment, HTTPS proxy & operational alerting (P1.2) — 4 December 2026
+
+Implemented `P1.2` repeatable deployment tooling, operational alerting, proxy/Compose
+hardening, and the second-operator runbook on branch `p1-2-repeatable-deployment`:
+
+- **Pre-flight deployment validator (`backend/services/deploy_check.py`):**
+  Added `python -m services.deploy_check --mode production|local [--check-runtime]`
+  verifying operator auth hashes, HTTPS origins & secure cookies, `DEBUG=false`,
+  12-digit `ACA_AWS_ACCOUNT_ID` pinning, non-placeholder LLM provider configuration,
+  private/HTTPS `ACA_RUNNER_URL`, immutable `sha256:` `ACA_JOB_IMAGE`, runner token
+  file permissions (`0400`/`0600`), `runner/config.json` policy schema, `.env` vs.
+  runner `state_backend` parity, and job retention bounds — never printing secrets.
+- **Operational alerts & diagnostics (`backend/services/alerts.py`, `GET /ready/alerts`):**
+  Added authenticated `GET /ready/alerts` (HTTP `200` for `ok`/`warning`, HTTP `503`
+  for `critical`) and `python -m services.alerts {check|record-backup}` diagnosing
+  missing/expired worker heartbeat (`worker_missing`), unavailable runner
+  (`runner_unavailable`), locked/uncertain actions (`reconciliation_required`),
+  failed/stale backups (`backup_failed`/`backup_stale`), and persistent storage
+  growth (`storage_growth` + `unpruned_read_jobs`).
+- **Release pinning, Compose healthchecks & HTTPS proxy (`docker-compose.yml`, `docker-compose.https.example.yml`, `frontend/nginx.conf`, `backend/.env.example`):**
+  Added `${ACA_RELEASE_VERSION:-v0.10.0-rc1}` image pinning across services, Docker
+  healthchecks for `job-worker` (`Jobs().worker_ready()`) and `terraform-runner`,
+  Nginx security headers (`server_tokens off`, `X-Content-Type-Options`,
+  `X-Frame-Options`, `Referrer-Policy`, `Permissions-Policy`) + forwarded headers,
+  and a pinned Caddy HTTPS reverse-proxy overlay (`docker-compose.https.example.yml`).
+- **Runbook & tests (`docs/operations.md`, `backend/tests/test_deploy_ops.py`, `backend/pytest.ini`):**
+  Documented clean-host install, upgrade/rollback, and worker/runner/alert diagnosis
+  for a second operator; added 6 offline unit/HTTP/invariant tests covering all
+  validator and alert conditions.
+- **Verification (4 December 2026):** `compileall`, `git diff --check`, full backend
+  `pytest` (**368 passed, 3 optional real-Chroma skipped**), `docker-compose.yml`
+  YAML validation, and frontend `npm run lint` / `npm test` (**30/30**) / `npm run build`
+  all passed.
+- **Remaining clean-host live rehearsal:** Clean-machine install/upgrade/HTTPS/restart
+  rehearsal using only published release artifacts belongs to the final `P1.4` gate.
+
 ## Data & security operations hardening (P1.1) — 4 December 2026
 
 Completed the remaining `P1.1` data and security hardening items on branch

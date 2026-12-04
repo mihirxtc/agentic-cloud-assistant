@@ -1211,3 +1211,99 @@ print(json.dumps(out, indent=2))
 | Isolated runner (`backend/requirements-runner.txt`) | `pip-audit --no-deps --disable-pip` | **0 known vulnerabilities** | Clean. |
 | Backend test lockfile (`backend/requirements-test.txt`) | `pip-audit --no-deps --disable-pip` | 4 packages with upstream fixes: `dnspython 2.9.0` → `2.9.2` (`CVE-2026-128089`), `fastmcp 3.2.4` → `3.4.10`/`4.1.2` (`GHSA-7xgj-8392-5q4r`), `opentelemetry-api 1.45.1` → `1.45.2` (`CVE-2026-126360`), `python-multipart 0.0.9` → `0.0.31` (`PYSEC-2026-1851..3040`) | **Owner: maintainer (`P0.4` / `P1.2` lockfile refresh).** Mitigated in single-operator deployment by mandatory session/CSRF auth on `/rag/documents/upload` and loopback/private network binding. |
 | Backend full runtime (`backend/requirements.txt`) | `pip-audit --no-deps --disable-pip` | Above 4 packages plus 5 ML/RAG packages: `chromadb 1.5.7` (`PYSEC-2026-311`, `3813..3815`, no fix listed yet), `oauthlib 4.0.0` → `4.0.1` (`CVE-2026-49272`), `pypdf2 3.0.1` → `3.9.0` (`PYSEC-2026-1835`), `sentence-transformers 2.7.0` → `5.6.0` (`PYSEC-2026-4164`), `transformers 4.57.6` → `5.10.0` (`PYSEC-2025-217`, `PYSEC-2026-2288..4174`) | **Owner: maintainer (`P0.4` production AI/RAG upgrade).** Requires coordinated PyTorch/Transformers/Chroma re-lock and live embedding/PDF verification before bumping. Mitigated meantime by authenticated single-operator upload only. |
+
+---
+
+## Repeatable deployment, HTTPS proxy, upgrades and alerts (P1.2)
+
+### 1. Pre-flight configuration validation
+
+Before starting a fresh or upgraded deployment, validate `backend/.env` and
+`backend/runner/config.json` without printing any secret values:
+
+```bash
+cd backend
+# Strict production checks (requires HTTPS origins, ACA_COOKIE_SECURE=true, DEBUG!=true,
+# 12-digit ACA_AWS_ACCOUNT_ID pin, immutable sha256: ACA_JOB_IMAGE, valid LLM provider,
+# and runner/env state_backend parity):
+python -m services.deploy_check --mode production
+
+# Local HTTP development check:
+python -m services.deploy_check --mode local
+
+# Inside a running container or host with the runner token mounted:
+python -m services.deploy_check --mode production --check-runtime
+```
+
+Exit code `0` confirms all required checks passed; exit code `2` lists concrete
+remediation errors without echoing credentials.
+
+### 2. Clean-host install with pinned release versions and HTTPS proxy
+
+1. Clone the exact tagged release commit and pin `ACA_RELEASE_VERSION`:
+   ```bash
+   export ACA_RELEASE_VERSION=v0.10.0-rc1
+   cp backend/.env.example backend/.env && chmod 600 backend/.env
+   cp backend/runner/config.example.json backend/runner/config.json && chmod 600 backend/runner/config.json
+   ```
+2. Populate `backend/.env` (generate `ACA_OPERATOR_PASSWORD_HASH` via
+   `python -m services.auth hash-password`, set `ACA_ALLOWED_ORIGINS=https://<domain>`,
+   `ACA_COOKIE_SECURE=true`, `DEBUG=false`, `ACA_AWS_ACCOUNT_ID=<12-digit>`, and one LLM
+   provider).
+3. Build pinned images and capture the immutable Terraform job image digest:
+   ```bash
+   docker compose --profile build build terraform-job
+   export ACA_JOB_IMAGE="$(docker image inspect aca-terraform-job:step7 --format '{{.Id}}')"
+   docker compose build backend job-worker terraform-runner terraform-egress frontend
+   docker compose --profile setup run --rm runner-token-init
+   ```
+4. Re-run `python -m services.deploy_check --mode production` with `ACA_JOB_IMAGE` exported.
+5. Start behind the pinned HTTPS proxy overlay (`docker-compose.https.example.yml`, which
+   terminates TLS via `caddy:2.10.2-alpine`, sets `Strict-Transport-Security`, and removes
+   direct HTTP host port exposure from `frontend`):
+   ```bash
+   export ACA_DOMAIN=aca.example.com
+   docker compose -f docker-compose.yml -f docker-compose.https.example.yml up -d
+   ```
+6. Confirm health and readiness:
+   - `docker compose ps` shows `backend`, `job-worker`, and `terraform-runner` as `healthy`.
+   - `GET https://<domain>/ready` returns HTTP `200`.
+   - Authenticated `GET /ready/jobs`, `GET /ready/terraform`, and `GET /ready/alerts`
+     return HTTP `200`.
+
+### 3. Upgrade and rollback procedure
+
+1. Confirm zero active `applying` or `reconciliation_required` actions via
+   `GET /ready/alerts`.
+2. Stop all writers (`docker compose stop frontend backend job-worker terraform-runner terraform-egress`)
+   and create an encrypted five-volume backup with `SHA256SUMS` (see P1.1 above).
+3. Checkout the new release tag, update `ACA_RELEASE_VERSION`, rebuild images, verify
+   `python -m services.deploy_check --mode production`, and start the stack.
+   - `ExecutionStore.initialize()` automatically takes a timestamped `schema-v<N>-*.sqlite3`
+     backup under `app_data/backups/` before applying any SQLite schema migration.
+4. **Rollback:** stop all writers, restore the five-volume backup into clean target
+   volumes (never mixing old SQLite with new runner ledgers), set `ACA_RELEASE_VERSION`
+   back to the previous tag, start the previous images, and verify `/ready` + `/ready/alerts`.
+
+### 4. Operational alerts and diagnosing a stopped worker or runner
+
+Query the authenticated operational alerts endpoint or run the CLI inside `backend`:
+
+```bash
+# HTTP probe (returns 200 for ok/warning, 503 for critical):
+curl -sf -H "Authorization: Bearer $ACA_MCP_TOKEN" https://<domain>/ready/alerts
+
+# CLI probe (exits 0=ok, 1=warning, 2=critical):
+docker compose exec -T backend python -m services.alerts check
+
+# Record outcome from your encrypted backup cron job:
+docker compose exec -T backend python -m services.alerts record-backup --status ok
+```
+
+| Alert code | Severity | Meaning & diagnosis |
+| --- | --- | --- |
+| `worker_missing` | `critical` | `job-worker` heartbeat is missing or older than `60s`. Check `docker compose ps job-worker` and `docker compose logs --tail=50 job-worker`, then restart `job-worker`. |
+| `runner_unavailable` | `critical` | `terraform-runner` failed authenticated readiness. Check `docker compose logs --tail=50 terraform-runner`, `ACA_JOB_IMAGE` digest, `runner_credentials/token` (`0400`), and `aca_terraform_jobs` internal network. |
+| `reconciliation_required` | `critical` | One or more jobs/executions have uncertain mutation outcomes and remain target-locked. Inspect `uncertain_execution_ids` via `inspect_interrupted_action` and reconcile with `reconcile_action` after verifying AWS state; never bypass locks. |
+| `backup_failed` / `backup_stale` | `critical` / `warning` | Last recorded backup failed or is older than `ACA_BACKUP_MAX_AGE_HOURS` (default `24`). Re-run the stopped-stack five-volume encrypted backup and call `python -m services.alerts record-backup --status ok`. |
+| `storage_growth` | `warning` / `critical` | Local `app_data` + `chroma_data` exceeded `ACA_STORAGE_WARN_MB` (`250` MiB) or `ACA_STORAGE_CRIT_MB` (`1000` MiB). Inspect `unpruned_read_jobs` and run `python -m services.jobs prune` or expand volume capacity. |
