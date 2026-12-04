@@ -1064,3 +1064,150 @@ The rehearsal verifies container isolation, five-volume persistence, permissions
 production runner ledger recovery; live AWS mutations and Terraform apply against
 AWS remain part of the separate sandbox-account acceptance gate (`P0.3`), detailed
 in [docs/sandbox-acceptance.md](sandbox-acceptance.md).
+
+---
+
+## Data inventory, retention, backup security and credential rotation (P1.1)
+
+### Data inventory
+
+| Storage area | Location / Docker volume | Contents stored | Sensitivity | Retention rule |
+| --- | --- | --- | --- | --- |
+| SQLite `executions`, `action_events`, `action_locks`, `action_requests`, `scans` | `app_data/aca.sqlite3` (`0600`) | Reviewed proposals, approval digests, actor/identity attribution, target locks, scan coverage records | High (audit evidence; no AWS/LLM secrets) | **Permanently retained** by automated maintenance; never pruned. |
+| SQLite `jobs`, `job_requests` | `app_data/aca.sqlite3` (`0600`) | Durable job status, timeline events, idempotency hashes, and result blobs (scans, costs, LLM output) | High (read-only results may hold AWS inventory/LLM text) | Terminal read-only `result` blobs scrubbed after `ACA_JOB_RETENTION_DAYS` (default `7`) or above `ACA_MAX_STORED_JOBS` (default `200`). Action/evidence/active jobs permanently preserved. |
+| SQLite `sessions`, `login_attempts` | `app_data/aca.sqlite3` (`0600`) | SHA-256 session token hashes, CSRF tokens, operator login rate-limit windows | High (auth state) | Expired rows deleted on login and during periodic retention pruning. |
+| Knowledge base vector store | `chroma_data` (`0700` / `10001:10001`) | Seeded security guidelines and operator-uploaded PDF/text chunks + replacement journal | Medium (operator documents) | Operator-managed via RAG add/replace/delete tools. |
+| Terraform workspaces | `terraform_workdirs` (`0700` / `10001:10001`) | Generated `main.tf`, override JSON, `.terraform.lock.hcl`, saved `tfplan` / `destroy_*.tfplan`, local state, generated `.pem` keys | Critical (Terraform state & private SSH keys) | Retained for plan/apply/destroy integrity; never auto-deleted. |
+| Runner control ledger | `runner_control` (`0700` / `10001:10001`) | Per-workspace `meta.json` (`0600`): plan manifests, owned resource IDs, one-shot dispatch & outcome ledger | High (anti-replay & reconciliation evidence) | **Permanently retained**; never pruned. |
+| Runner bearer token | `runner_credentials/token` (`0400`) | Shared API↔runner bearer secret | Critical (secret) | Rotated manually during maintenance window (see below). |
+| Operator configuration | `backend/.env` (`0600`, untracked) | Password hash, MCP token hash, AWS account pin/region, optional LLM/AWS credentials | Critical (secrets) | Host-only private file; never committed or logged. |
+| Process logs | Container stdout/stderr / `.dev/logs/` (`0700`) | Uvicorn, FastMCP, worker diagnostics (`services.diagnostics`), runner errors | Medium (redacted) | Filtered through `services.logging_config.RedactingFormatter`; rotate via host/Docker log driver (`max-size`, `max-file`). |
+
+### Bounded job-result retention
+
+Completed read-only background jobs (`full_aws_scan`, `scan_*`, `run_security_analysis_with_summary`,
+`estimate_costs`, `get_cost_with_summary`, `generate_terraform_*`, and `agent_run` jobs
+that produced no `execution_id`) can accumulate raw AWS inventory and LLM output inside
+`app_data/aca.sqlite3`.
+
+Configure retention in `backend/.env`:
+
+- `ACA_JOB_RETENTION_DAYS` (default `7`, minimum `1`): scrub `result` blobs from eligible
+  terminal read-only jobs older than this many days.
+- `ACA_MAX_STORED_JOBS` (default `200`, minimum `0`): retain at most this many newest
+  eligible read-only `result` blobs; older read-only results beyond the cap are scrubbed.
+
+Scrubbing replaces only `job["result"]` with a bounded marker
+(`{"pruned": true, "pruned_at": "...", "reason": "retention_policy"}`) and records
+`result_pruned_at`. It **never** modifies or deletes:
+- Active jobs (`queued`, `running`) or `reconciliation_required` jobs
+- Any mutation/proposal job (`_approved_action`, `_legacy_action`,
+  `run_terraform_plan_mcp`, `revoke_open_ingress_rule`, `rollback_execution`, or any
+  `agent_run` that created an `execution_id`)
+- `executions`, `action_events`, `action_locks`, `action_requests`, `scans`, or `job_requests`
+
+The worker runs retention pruning automatically at most once per hour (tracked via
+`metadata.last_retention_prune_at`), and operators can invoke it explicitly at any time:
+
+```bash
+cd backend
+python -m services.jobs prune --dry-run
+python -m services.jobs prune --days 7 --max-jobs 200
+```
+
+### Log redaction review
+
+All first-party and third-party Python log handlers (`root`, `uvicorn`, `uvicorn.error`,
+`uvicorn.access`, and propagated `fastmcp` records) are wrapped by
+`services.logging_config.RedactingFormatter` across `backend/main.py`,
+`backend/mcp_server.py`, `backend/services/job_worker.py`, and `backend/runner/broker.py`.
+Redacted classes include:
+- Configured environment secrets (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
+  `AWS_SESSION_TOKEN`, `ANTHROPIC_API_KEY`, `GROQ_API_KEY`, `ACA_OPERATOR_PASSWORD_HASH`,
+  `ACA_MCP_TOKEN_SHA256`)
+- AWS access key IDs (`AKIA*`, `ASIA*`), Groq/Anthropic keys (`gsk_*`, `sk-ant-*`),
+  PBKDF2 hashes, `Bearer`/`Basic` auth headers, session/CSRF cookies and labeled secret
+  fields
+- PEM private key blocks (`-----BEGIN ... PRIVATE KEY-----` … `-----END ... PRIVATE KEY-----`)
+  and embedded URL passwords (`https://user:pass@host`)
+
+`services.diagnostics` additionally logs only fixed failure categories and correlation IDs
+(`job_id`, `execution_id`, `operation`, `phase`) without raw exception text or arguments.
+
+### Backup encryption and access control
+
+Because the five-volume backup bundle contains `runner_credentials/token`, Terraform state,
+and any generated `.pem` keys, never store plaintext `.tar` archives on shared filesystems
+or unencrypted object storage:
+
+1. Create `BACKUP_DIR` with mode `0700` on a local encrypted disk, produce the five `.tar`
+   archives (`0600`) and `SHA256SUMS` (`0600`) while all writers are stopped (as above).
+2. Encrypt the bundle before moving it off-host (for example with `age` or `gpg`):
+   ```bash
+   tar -C "$BACKUP_DIR" -cf - app_data.tar chroma_data.tar terraform_workdirs.tar \
+     runner_control.tar runner_credentials.tar SHA256SUMS \
+     | gpg --symmetric --cipher-algo AES256 --output "aca-backup-$(date -u +%Y%m%dT%H%M%SZ).tar.gpg"
+   chmod 600 aca-backup-*.tar.gpg
+   rm -rf "$BACKUP_DIR"
+   ```
+3. Keep the backup passphrase/key in a separate secret store from the encrypted archives,
+   restrict access to the single operator account, and verify `SHA256SUMS` after decryption
+   before restoring.
+
+### Credential rotation
+
+Rotate every secret with minimal downtime and zero orphaned sessions:
+
+1. **Operator password (`ACA_OPERATOR_PASSWORD_HASH`):**
+   - Generate a new salted hash: `cd backend && python -m services.auth hash-password`.
+   - Replace `ACA_OPERATOR_PASSWORD_HASH` in `backend/.env` and restart `backend`.
+   - Changing the hash updates the server `config_tag`, immediately invalidating all prior
+     browser sessions in SQLite `sessions`.
+2. **External MCP bearer token (`ACA_MCP_TOKEN_SHA256`):**
+   - Generate a new token/digest: `cd backend && python -m services.auth generate-token`.
+   - Update `ACA_MCP_TOKEN_SHA256` in `backend/.env`, restart `backend`, and update the
+     caller's secret store. Previous bearer tokens stop authenticating immediately.
+3. **Internal runner token (`runner_credentials/token`):**
+   - Stop `backend`, `job-worker`, and `terraform-runner` (verify zero `applying` jobs first).
+   - Remove the old token inside `runner_credentials` and re-run `terraform-runner-init`
+     (or `python -m runner.token`) to generate a fresh `0400` 256-bit token owned by `10001:10001`.
+   - Start `terraform-runner`, `job-worker`, and `backend`, then confirm `GET /ready/terraform`
+     returns HTTP `200`.
+4. **AWS credentials / IAM role:**
+   - Prefer short-lived IAM role / STS credentials over static IAM access keys.
+   - Because every operation verifies STS identity fresh (`services.aws_connection.verify_connection`),
+     replacing credentials in `backend/.env` and restarting `backend` and `job-worker`
+     immediately takes effect; confirm via `GET /auth/aws-identity`.
+5. **LLM provider API keys (`GROQ_API_KEY`, `ANTHROPIC_API_KEY`):**
+   - Rotate at the provider, update `backend/.env`, restart `backend` and `job-worker`,
+     and revoke the previous key at the provider.
+
+### Data export (operator audit snapshot)
+
+To export a read-only JSON snapshot of execution history, action audit events, and scan
+coverage records without exporting session hashes or secrets:
+
+```bash
+python3 -c '
+import json, sqlite3
+conn = sqlite3.connect("backend/data/aca.sqlite3")
+out = {
+    "executions": [json.loads(r[0]) for r in conn.execute("SELECT payload FROM executions ORDER BY rowid")],
+    "action_events": [
+        {"sequence": r[0], "execution_id": r[1], **json.loads(r[2])}
+        for r in conn.execute("SELECT sequence, execution_id, payload FROM action_events ORDER BY sequence")
+    ],
+    "scans": [json.loads(r[0]) for r in conn.execute("SELECT payload FROM scans ORDER BY rowid")],
+}
+print(json.dumps(out, indent=2))
+' > aca-audit-export.json && chmod 600 aca-audit-export.json
+```
+
+### Dependency security audit (4 December 2026)
+
+| Surface | Tool | Result | Owner / Action |
+| --- | --- | --- | --- |
+| Frontend (`frontend/package-lock.json`) | `npm audit` | **0 vulnerabilities** (15 findings — 1 critical, 11 high, 2 moderate, 1 low — resolved via non-breaking `npm audit fix`; `npm run lint`, `npm test`, `npm run build` pass) | Fixed on branch `p1-1-data-security-ops`. |
+| Isolated runner (`backend/requirements-runner.txt`) | `pip-audit --no-deps --disable-pip` | **0 known vulnerabilities** | Clean. |
+| Backend test lockfile (`backend/requirements-test.txt`) | `pip-audit --no-deps --disable-pip` | 4 packages with upstream fixes: `dnspython 2.9.0` → `2.9.2` (`CVE-2026-128089`), `fastmcp 3.2.4` → `3.4.10`/`4.1.2` (`GHSA-7xgj-8392-5q4r`), `opentelemetry-api 1.45.1` → `1.45.2` (`CVE-2026-126360`), `python-multipart 0.0.9` → `0.0.31` (`PYSEC-2026-1851..3040`) | **Owner: maintainer (`P0.4` / `P1.2` lockfile refresh).** Mitigated in single-operator deployment by mandatory session/CSRF auth on `/rag/documents/upload` and loopback/private network binding. |
+| Backend full runtime (`backend/requirements.txt`) | `pip-audit --no-deps --disable-pip` | Above 4 packages plus 5 ML/RAG packages: `chromadb 1.5.7` (`PYSEC-2026-311`, `3813..3815`, no fix listed yet), `oauthlib 4.0.0` → `4.0.1` (`CVE-2026-49272`), `pypdf2 3.0.1` → `3.9.0` (`PYSEC-2026-1835`), `sentence-transformers 2.7.0` → `5.6.0` (`PYSEC-2026-4164`), `transformers 4.57.6` → `5.10.0` (`PYSEC-2025-217`, `PYSEC-2026-2288..4174`) | **Owner: maintainer (`P0.4` production AI/RAG upgrade).** Requires coordinated PyTorch/Transformers/Chroma re-lock and live embedding/PDF verification before bumping. Mitigated meantime by authenticated single-operator upload only. |

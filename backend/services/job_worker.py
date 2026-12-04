@@ -17,6 +17,10 @@ def run_once(queue=None, owner=None):
     owner = owner or uuid.uuid4().hex
     queue.worker_heartbeat(owner)
     queue.recover()
+    try:
+        queue.maybe_prune_results()
+    except Exception as error:
+        worker_failure({'job_id': 'maintenance', 'operation': 'retention_prune'}, error, phase='maintenance')
     job = queue.claim(owner)
     if not job:
         return False

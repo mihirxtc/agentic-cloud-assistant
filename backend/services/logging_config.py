@@ -24,11 +24,15 @@ _LABELED_SECRET = re.compile(
     """
 )
 _TOKEN = re.compile(
-    r"(?i)\bBearer\s+[a-z0-9._~+/-]+=*"
+    r"(?i)\b(?:Bearer|Basic)\s+[a-z0-9._~+/-]+=*"
     r"|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b"
     r"|\b(?:gsk_|sk-ant-)[a-z0-9_-]+"
     r"|\bpbkdf2_sha256:\d+:[0-9a-f]+:[0-9a-f]+"
 )
+_PEM_PRIVATE_KEY = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_URL_CREDENTIALS = re.compile(r"(?i)\b(https?://)([^/\s:@]+):([^/\s@]+)@")
 
 
 def _redact_value(match):
@@ -51,6 +55,8 @@ class RedactingFormatter(logging.Formatter):
 
     def format(self, record):
         rendered = self.formatter.format(record)
+        rendered = _PEM_PRIVATE_KEY.sub(_REDACTED, rendered)
+        rendered = _URL_CREDENTIALS.sub(rf"\1\2:{_REDACTED}@", rendered)
         rendered = _LABELED_SECRET.sub(_redact_value, rendered)
         rendered = _TOKEN.sub(_REDACTED, rendered)
         if self.configured_secrets:
@@ -61,7 +67,7 @@ class RedactingFormatter(logging.Formatter):
 def configure_logging():
     """Protect the root and Uvicorn sinks without replacing their handlers."""
     logging.basicConfig(format="%(levelname)s %(name)s %(message)s")
-    for name in ("", "uvicorn", "uvicorn.access"):
+    for name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
         logger = logging.getLogger(name)
         for handler in logger.handlers:
             if not isinstance(handler.formatter, RedactingFormatter):

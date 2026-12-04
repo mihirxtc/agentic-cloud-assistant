@@ -6,7 +6,7 @@ import pytest
 from services.logging_config import RedactingFormatter, configure_logging
 
 
-@pytest.mark.parametrize("name", ["", "uvicorn", "uvicorn.access"])
+@pytest.mark.parametrize("name", ["", "uvicorn", "uvicorn.error", "uvicorn.access"])
 def test_process_handlers_redact_arguments_and_tracebacks(name, monkeypatch):
     output = io.StringIO()
     handler = logging.StreamHandler(output)
@@ -44,3 +44,25 @@ def test_process_handlers_redact_arguments_and_tracebacks(name, monkeypatch):
         "fake-bearer-token", "fake-aws-secret", "fake-csrf-token",
     ):
         assert secret not in rendered
+
+
+def test_redacts_pem_private_keys_basic_auth_and_url_passwords(monkeypatch):
+    output = io.StringIO()
+    handler = logging.StreamHandler(output)
+    handler.setFormatter(logging.Formatter("%(levelname)s %(message)s"))
+    logger = logging.getLogger("uvicorn.error")
+    monkeypatch.setattr(logger, "handlers", [handler])
+    monkeypatch.setattr(logger, "propagate", False)
+
+    configure_logging()
+    pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAfakekeymaterial\n-----END RSA PRIVATE KEY-----"
+    logger.error(
+        "failed Basic dXNlcjpzZWNyZXQ= proxy=https://svc:proxy-secret@proxy.internal:8443 key=%s",
+        pem,
+    )
+    rendered = output.getvalue()
+    assert "MIIEpAIBAAKCAQEAfakekeymaterial" not in rendered
+    assert "dXNlcjpzZWNyZXQ=" not in rendered
+    assert "proxy-secret" not in rendered
+    assert "https://svc:[redacted]@proxy.internal:8443" in rendered
+    assert rendered.count("[redacted]") >= 3
