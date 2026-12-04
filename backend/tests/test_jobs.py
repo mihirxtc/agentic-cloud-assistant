@@ -285,3 +285,143 @@ def test_cancel_approved_but_unclaimed_job_revokes_dispatch_atomically(queued):
     queued[2].test_runner.run.assert_not_called()
     with queued[2]._connection() as db:
         assert db.execute('SELECT * FROM action_locks').fetchall() == []
+
+
+def _insert_finished_read_job(queue, operation, result, updated_at, *, status='complete', idempotency_key=''):
+    import json
+    args = {'idempotency_key': idempotency_key} if idempotency_key else {}
+    submitted = queue.submit(operation, args, {
+        'account_id': '111111111111', 'region': 'eu-west-1',
+        'partition': 'aws', 'arn': 'arn:aws:iam::111111111111:user/test', 'verified_at': 'now',
+    })
+    job = queue.get(submitted['job_id'])
+    job.update(status=status, stage='Finished', updated_at=updated_at, result=result)
+    with queue.store._connection() as db:
+        queue.save(db, job)
+        db.commit()
+    return job['job_id']
+
+
+def test_retention_prunes_old_read_results_but_preserves_evidence_and_active_jobs(queued):
+    import json
+    _, _, store, identity, queue = queued
+    now = time.time()
+    old = now - 10 * 86400
+    recent = now - 3600
+
+    # 1. Evidence jobs: plan + uncertain/locked approved action, later aged past retention.
+    proposal, apply_desc = approved(queued)
+    assert queue.claim('worker-c')['job_id'] == apply_desc['job_id']
+    queue.recover(now + 120)
+    assert queue.get(apply_desc['job_id'])['status'] == 'reconciliation_required'
+
+    # 2. Expired read-only scan with sensitive inventory + idempotency key.
+    old_scan_id = _insert_finished_read_job(
+        queue, 'full_aws_scan',
+        {'ec2': {'instances': [{'id': 'i-old-inventory'}]}, 'llm_summary': 'old output'},
+        old, idempotency_key='old-scan-key-1234',
+    )
+    # 3. Three recent read-only jobs so max_stored_jobs=2 prunes the oldest recent one by cap.
+    recent_cost_id = _insert_finished_read_job(
+        queue, 'estimate_costs', {'status': 'complete', 'current_month': {'amount': 12.34}}, recent,
+    )
+    mid_scan_id = _insert_finished_read_job(
+        queue, 'scan_s3_buckets', {'buckets': [{'name': 'mid-bucket'}]}, recent + 10,
+    )
+    newest_agent_no_issue = _insert_finished_read_job(
+        queue, 'agent_run', {'status': 'no_issues', 'findings': []}, recent + 20,
+    )
+    # 4. Old agent_run that DID produce a proposal (execution_id) — MUST be preserved.
+    old_agent_proposal = _insert_finished_read_job(
+        queue, 'agent_run', {'status': 'awaiting_approval', 'execution_id': 'exec_from_agent'}, old,
+    )
+    # 5. Active queued and running read-only jobs — MUST be preserved.
+    running_read = queue.submit('estimate_costs', {}, identity.identity)['job_id']
+    queued_read = queue.submit('full_aws_scan', {}, identity.identity)['job_id']
+    assert queue.claim('worker-a')['job_id'] == running_read  # running_read is actively running
+    assert queue.get(queued_read)['status'] == 'queued'
+
+    plan_job_id = next(j['job_id'] for j in queue.list() if j['operation'] == 'run_terraform_plan_mcp')
+    with store._connection() as db:
+        for jid in (plan_job_id, apply_desc['job_id']):
+            j = json.loads(db.execute('SELECT payload FROM jobs WHERE job_id=?', (jid,)).fetchone()[0])
+            j['updated_at'] = old
+            db.execute('UPDATE jobs SET payload=? WHERE job_id=?', (json.dumps(j), jid))
+        # Seed one expired and one active browser session.
+        db.execute("INSERT INTO sessions VALUES ('expired-tok', 'csrf1', 'op', 'tag', ?)", (now - 10,))
+        db.execute("INSERT INTO sessions VALUES ('active-tok', 'csrf2', 'op', 'tag', ?)", (now + 3600,))
+        db.commit()
+
+    # Dry run makes zero mutations.
+    dry = queue.prune_results(retention_days=7, max_stored_jobs=2, now=now, dry_run=True)
+    assert dry['dry_run'] is True
+    assert dry['pruned_results'] == 2  # old_scan_id (expired) + recent_cost_id (over cap=2)
+    assert dry['expired_sessions_deleted'] == 1
+    assert 'ec2' in queue.get(old_scan_id)['result']
+
+    # Real run scrubs expired & over-cap read results, preserving all evidence & active jobs.
+    summary = queue.prune_results(retention_days=7, max_stored_jobs=2, now=now)
+    assert summary['pruned_results'] == 2
+    assert summary['kept_read_results'] == 2
+    assert summary['expired_sessions_deleted'] == 1
+
+    # Old scan and over-cap cost results are replaced with bounded marker; metadata & idempotency survive.
+    pruned_old = queue.get(old_scan_id)
+    assert pruned_old['result']['pruned'] is True
+    assert pruned_old['result']['reason'] == 'retention_policy'
+    assert pruned_old['result_pruned_at'] == pruned_old['result']['pruned_at']
+    assert 'i-old-inventory' not in json.dumps(pruned_old)
+    assert public(pruned_old)['result_pruned_at'] == pruned_old['result_pruned_at']
+
+    pruned_cap = queue.get(recent_cost_id)
+    assert pruned_cap['result']['pruned'] is True
+
+    # Two newest read-only results survived.
+    assert queue.get(mid_scan_id)['result']['buckets'][0]['name'] == 'mid-bucket'
+    assert queue.get(newest_agent_no_issue)['result']['status'] == 'no_issues'
+
+    # ALL evidence jobs, active jobs, executions, locks, audit events & job_requests survived untouched.
+    assert queue.get(old_agent_proposal)['result']['execution_id'] == 'exec_from_agent'
+    assert queue.get(plan_job_id)['result']['approval_digest'] == proposal['approval_digest']
+    assert queue.get(apply_desc['job_id'])['status'] == 'reconciliation_required'
+    assert queue.get(running_read)['status'] == 'running'
+    assert queue.get(queued_read)['status'] == 'queued'
+    assert store.get(proposal['execution_id'])['status'] == 'uncertain'
+    assert len(store.action_events(proposal['execution_id'])) >= 3
+    with store._connection() as db:
+        assert db.execute('SELECT execution_id FROM action_locks').fetchone()[0] == proposal['execution_id']
+        assert db.execute('SELECT token_hash FROM sessions').fetchall() == [('active-tok',)]
+        assert db.execute("SELECT job_id FROM job_requests WHERE request_key='submit:old-scan-key-1234'").fetchone()[0] == old_scan_id
+
+    # Idempotency: immediate re-run prunes nothing.
+    second = queue.prune_results(retention_days=7, max_stored_jobs=2, now=now)
+    assert second['pruned_results'] == 0
+    assert second['already_pruned'] >= 2
+
+
+def test_retention_throttling_cli_and_invalid_env_safety(queued, monkeypatch, capsys):
+    import json
+    _, _, store, _, queue = queued
+    now = time.time()
+    old_id = _insert_finished_read_job(queue, 'full_aws_scan', {'raw': 'secret-inventory'}, now - 9 * 86400)
+
+    first = queue.maybe_prune_results(now=now, interval_seconds=3600)
+    assert first is not None and first['pruned_results'] == 1
+    assert queue.get(old_id)['result']['pruned'] is True
+    # Within throttle interval: returns None without re-running.
+    assert queue.maybe_prune_results(now=now + 60, interval_seconds=3600) is None
+
+    # CLI entrypoint works cleanly with --dry-run.
+    monkeypatch.setattr(jobs, 'Jobs', lambda: queue)
+    assert jobs.main(['prune', '--days', '7', '--max-jobs', '10', '--dry-run']) == 0
+    parsed = json.loads(capsys.readouterr().out)
+    assert parsed['dry_run'] is True and parsed['retention_days'] == 7
+
+    # Misconfigured env var fails closed in retention_settings, but never crashes job_worker.run_once.
+    monkeypatch.setenv('ACA_JOB_RETENTION_DAYS', '0')
+    with pytest.raises(ValueError, match='at least 1'):
+        jobs.retention_settings()
+    with store._connection() as db:
+        db.execute("DELETE FROM metadata WHERE key='last_retention_prune_at'")
+        db.commit()
+    assert job_worker.run_once(queue) is False

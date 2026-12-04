@@ -1,6 +1,49 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **30 November 2026** (Europe/London).
+Updated: **4 December 2026** (Europe/London).
+
+## Data & security operations hardening (P1.1) — 4 December 2026
+
+Completed the remaining `P1.1` data and security hardening items on branch
+`p1-1-data-security-ops` (building on merged PR #5 `5d704c0` service log redaction):
+
+- **Bounded job-result retention (`backend/services/jobs.py`, `backend/services/job_worker.py`, `backend/.env.example`):**
+  Added configurable retention (`ACA_JOB_RETENTION_DAYS`, default `7`;
+  `ACA_MAX_STORED_JOBS`, default `200`) via `Jobs.prune_results(...)`, an explicit
+  CLI (`python -m services.jobs prune [--days N] [--max-jobs N] [--dry-run]`), and
+  a throttled hourly worker maintenance hook (`Jobs.maybe_prune_results`). Scrubs
+  only terminal read-only job `result` blobs (replacing raw AWS inventory/LLM text
+  with a bounded `{"pruned": true, ...}` marker and `result_pruned_at`) plus expired
+  SQLite `sessions` and `login_attempts`. Permanently preserves active (`queued`,
+  `running`), `reconciliation_required`, and all action/evidence jobs, as well as
+  `executions`, `action_events`, `action_locks`, `action_requests`, `scans`, and
+  `job_requests`.
+- **Log redaction hardening (`backend/services/logging_config.py`, `backend/tests/test_logging_config.py`):**
+  Audited first-party and third-party logging across `backend/`; added `uvicorn.error`
+  handler wrapping plus redaction of PEM private key blocks, `Basic` auth headers,
+  and embedded URL credentials (`https://user:pass@host`).
+- **Operational documentation (`docs/operations.md`):**
+  Added a full data inventory table, bounded retention rules, backup encryption and
+  access control procedure (`gpg --symmetric --cipher-algo AES256`, `0600`/`0700`),
+  five-secret credential rotation runbook, read-only SQLite audit export command,
+  and dated dependency security audit table.
+- **Dependency security audit:**
+  - Frontend (`frontend/package-lock.json`): resolved all **15 vulnerabilities**
+    (1 critical, 11 high, 2 moderate, 1 low) via non-breaking `npm audit fix` →
+    **0 vulnerabilities**.
+  - Isolated runner (`backend/requirements-runner.txt`): `pip-audit --no-deps --disable-pip`
+    reported **0 known vulnerabilities**.
+  - Backend runtime/test lockfiles (`backend/requirements-test.txt` and
+    `backend/requirements.txt`): catalogued 4 test/core packages and 5 ML/RAG
+    packages with upstream advisories, mitigations, and named owner (`maintainer /
+    P0.4 & P1.2 lockfile refresh`) in `docs/operations.md`.
+- **Verification (4 December 2026):**
+  - Backend: `python -m compileall -q main.py http_app.py mcp_server.py services rag`
+    passed; full `python -m pytest -q` passed (**362 passed, 3 optional real-Chroma
+    checks skipped** in locked Python 3.11 test env).
+  - Scripts: `python -m unittest discover -s ../scripts/tests -v` passed (**13 passed**).
+  - Frontend: `npm audit` (**0 vulnerabilities**), `npm run lint`, `npm test`
+    (**30/30 passed**), and `npm run build` (663.61 kB main bundle) all passed.
 
 ## Full Docker Compose & production runner-ledger recovery (P0.2) — 30 November 2026
 
