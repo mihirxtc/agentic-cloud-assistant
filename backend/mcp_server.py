@@ -434,6 +434,30 @@ def get_execution_history_tool() -> dict:
 
 
 @mcp.tool()
+def export_evidence_report(
+    execution_id: str = "",
+    before_scan_id: str = "",
+    after_scan_id: str = "",
+    format: str = "markdown",
+) -> dict:
+    """Export a redacted before/after workflow evidence report from persisted SQLite history."""
+    from services.evidence_report import build_evidence_report, render_markdown_report
+
+    fmt = (format or "markdown").strip().lower()
+    if fmt not in ("markdown", "json"):
+        raise ValueError("format must be 'markdown' or 'json'")
+    report = build_evidence_report(
+        get_execution_store(),
+        execution_id=execution_id.strip() or None,
+        before_scan_id=before_scan_id.strip() or None,
+        after_scan_id=after_scan_id.strip() or None,
+    )
+    if fmt == "json":
+        return {"report": report}
+    return {"report": report, "markdown": render_markdown_report(report)}
+
+
+@mcp.tool()
 def summarise_plan_for_human(
     plan_output: str,
     issue_being_fixed: str,
@@ -554,7 +578,7 @@ async def agent_run(
     hcl = terraform_result.get("hcl", "")
 
     progress('Planning proposed remediation')
-    proposal = await asyncio.to_thread(propose_terraform, hcl, fix_request)
+    proposal = await asyncio.to_thread(propose_terraform, hcl, fix_request, '', scan_data["scan_id"])
     return {**proposal, "issue": issue, "hcl": hcl, "summary": "Review the saved Terraform plan before approving."}
 
 

@@ -330,14 +330,46 @@ class ExecutionStore:
             raise KeyError("Execution does not exist")
         return json.loads(row[0])
 
+    @staticmethod
+    def _sanitize_finding(finding: dict) -> dict:
+        raw_meta = finding.get("metadata") if isinstance(finding.get("metadata"), dict) else {}
+        safe_meta = {}
+        for key in ("port", "protocol", "from_port", "to_port"):
+            if key in raw_meta and raw_meta[key] is not None:
+                safe_meta[key] = raw_meta[key]
+        if isinstance(raw_meta.get("sources"), list):
+            public_sources = [s for s in raw_meta["sources"] if s in ("0.0.0.0/0", "::/0")]
+            if public_sources:
+                safe_meta["sources"] = sorted(set(public_sources))
+        return {
+            "finding_id": finding.get("finding_id"),
+            "rule": finding.get("rule"),
+            "severity": finding.get("severity"),
+            "title": finding.get("title"),
+            "resource_type": finding.get("resource_type"),
+            "resource_id": finding.get("resource_id"),
+            "metadata": safe_meta,
+        }
+
     def record_scan(self, identity, services):
-        """Retain identity/coverage evidence, not raw inventory or credentials."""
+        """Retain identity/coverage/finding summary evidence, never raw inventory or credentials."""
         self.initialize()
         scan_id = "scan_" + uuid.uuid4().hex
-        from services.scan_coverage import scan_coverage
-        record = {"scan_id": scan_id, "aws_identity": identity,
-                  "coverage": scan_coverage(services),
-                  "service_statuses": {name: data.get("status", "error") for name, data in services.items()}}
+        from services.scan_coverage import assessment
+        assessed = assessment(services)
+        findings = [self._sanitize_finding(item) for item in assessed["findings"]]
+        recorded_at = datetime.now(timezone.utc).isoformat()
+        record = {
+            "scan_id": scan_id,
+            "aws_identity": identity,
+            "recorded_at": recorded_at,
+            "coverage": assessed["coverage"],
+            "service_statuses": {name: data.get("status", "error") for name, data in services.items()},
+            "findings": findings,
+            "total_findings": len(findings),
+            "severity_counts": assessed["severity_counts"],
+            "health_score": assessed["health_score"],
+        }
         with self._connection() as connection:
             connection.execute("INSERT INTO scans VALUES (?, ?)", (scan_id, json.dumps(record)))
             connection.commit()
@@ -350,6 +382,28 @@ class ExecutionStore:
         if row is None:
             raise KeyError("Scan does not exist")
         return json.loads(row[0])
+
+    def list_scans(self, limit: int = 100) -> list:
+        self.initialize()
+        bounded = max(1, min(int(limit), 500))
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT rowid, payload FROM scans ORDER BY rowid DESC LIMIT ?", (bounded,)
+            ).fetchall()
+        results = []
+        for rowid, payload in rows:
+            item = json.loads(payload)
+            item["_rowid"] = rowid
+            results.append(item)
+        return results
+
+    def has_active_lock(self, execution_id: str) -> bool:
+        self.initialize()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM action_locks WHERE execution_id = ? LIMIT 1", (execution_id,)
+            ).fetchone()
+        return row is not None
 
     def check(self):
         """Exercise a real write transaction without retaining probe data."""

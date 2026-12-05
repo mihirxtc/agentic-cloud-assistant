@@ -1307,3 +1307,40 @@ docker compose exec -T backend python -m services.alerts record-backup --status 
 | `reconciliation_required` | `critical` | One or more jobs/executions have uncertain mutation outcomes and remain target-locked. Inspect `uncertain_execution_ids` via `inspect_interrupted_action` and reconcile with `reconcile_action` after verifying AWS state; never bypass locks. |
 | `backup_failed` / `backup_stale` | `critical` / `warning` | Last recorded backup failed or is older than `ACA_BACKUP_MAX_AGE_HOURS` (default `24`). Re-run the stopped-stack five-volume encrypted backup and call `python -m services.alerts record-backup --status ok`. |
 | `storage_growth` | `warning` / `critical` | Local `app_data` + `chroma_data` exceeded `ACA_STORAGE_WARN_MB` (`250` MiB) or `ACA_STORAGE_CRIT_MB` (`1000` MiB). Inspect `unpruned_read_jobs` and run `python -m services.jobs prune` or expand volume capacity. |
+
+---
+
+## Workflow evidence report export (P1.3)
+
+Export a readable, redacted before/after evidence report for any reviewed execution (or
+scan-only audit) from persisted SQLite provenance without leaking raw AWS inventory,
+credentials, private CIDRs/IPs, raw HCL, or SSH key material:
+
+```bash
+# CLI export (writes private 0600 file):
+cd backend
+python -m services.evidence_report --execution-id <execution_id> --format markdown --output evidence.md
+python -m services.evidence_report --latest --format json --output evidence.json
+
+# Authenticated HTTP download (requires browser session or MCP bearer token):
+curl -sf -H "Authorization: Bearer $ACA_MCP_TOKEN" \
+  "https://<domain>/reports/evidence?execution_id=<execution_id>&format=markdown&download=true" \
+  -o evidence.md
+```
+
+The report is also available through the `export_evidence_report` MCP tool and via the
+**Export Evidence (.md)** / **Export JSON** buttons inside **Execution History**.
+
+Report guarantees:
+- Includes AWS account/region/partition, UTC timestamps, before-change scan coverage,
+  unknown/uninspected areas, confirmed findings, check score, reviewed action metadata,
+  approval digest, proposer/approver/reconciler attribution, state transition timeline,
+  execution outcome, target lock status, and post-change rescan comparison.
+- Partial or failed scans omit check scores (`null`), list uninspected services and
+  unknown check families explicitly, and state that absence of findings in uninspected
+  areas does not confirm remediation.
+- Uncertain or failed executions explicitly warn that remediation is not confirmed and
+  that a post-change rescan alone does not prove termination or release the target lock.
+- Raw unflagged inventory, credentials/tokens, PEM keys, private IPv4/IPv6 addresses and
+  non-public CIDRs, raw HCL, IAM principal ARNs, and raw background job/LLM blobs are
+  excluded or redacted while preserving public `0.0.0.0/0` and `::/0` exposure evidence.

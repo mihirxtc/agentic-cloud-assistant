@@ -78,12 +78,13 @@ def _prepare(entry, result):
     return action_view(store.prepare_action(entry['execution_id'], updates))
 
 
-def propose_terraform(hcl, description='', idempotency_key=''):
+def propose_terraform(hcl, description='', idempotency_key='', scan_id=''):
     from services import execution_service as execution
     # Each normal proposal creates its own workspace.
     workspace = execution.create_execution_id()
+    extra = {'scan_id': scan_id} if scan_id else {}
     entry, created = _begin('terraform_apply', 'tf:' + workspace, {'hcl': hcl, 'description': description},
-                             idempotency_key, reserve=True, execution_id=workspace, workspace_id=workspace, plan_file='tfplan', description=description, runner_contract=1)
+                             idempotency_key, reserve=True, execution_id=workspace, workspace_id=workspace, plan_file='tfplan', description=description, runner_contract=1, **extra)
     if not created:
         return action_view(entry)
     result = execution.run_terraform_plan(hcl, workspace)
