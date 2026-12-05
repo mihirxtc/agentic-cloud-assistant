@@ -1,6 +1,18 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **4 December 2026** (Europe/London).
+Updated: **5 December 2026** (UTC).
+
+## Cross-platform launcher, frontend bundle/timeout hardening & RAG prompt-injection defense — 5 December 2026
+
+Completed three iterative hardening increments on top of `P1.2`:
+
+- **Cross-platform macOS & Linux launcher (`scripts/dev.sh`, `scripts/tests/test_dev_scripts.py`, `README.md`, `docs/operations.md`, `run_instructions.md`):**
+  Added portable Python 3 (`fcntl.flock`, `os.setsid`) fallbacks when Linux `util-linux` (`setsid`, `flock`) is absent, replaced Bash 4+ `wait -n` with a signal-safe loop compatible with macOS default Bash 3.2, added macOS `open` browser support, and added a portable-PATH regression test without `setsid`/`flock`.
+- **Frontend bundle splitting, MCP timeouts & repo hygiene (`frontend/vite.config.js`, `frontend/src/components/Dashboard.jsx`, `frontend/src/api/mcpClient.js`, `frontend/tests/mcpClient.test.js`, `backend/scripts/terraform_s3_backend_setup.sh`):**
+  Lazy-loaded heavy dashboard panels (`InfrastructurePanel`, `SecurityPanel`, `CostPanel`, `TerraformPanel`, `SecurityAgentPanel`, `KnowledgeBasePanel`) and added Rolldown `codeSplitting` groups (`react-vendor`, `charts`), cutting the main entry chunk from **667.46 kB** to **48.77 kB** and clearing the Vite >500 kB chunk warning. Added `AbortController` request timeouts (`DEFAULT_REQUEST_TIMEOUT_MS = 120_000`) and external `AbortSignal` cancellation to `MCPClient` with 4 new unit tests. Renamed `backend/scipts/` to `backend/scripts/`.
+- **RAG prompt-injection delimiting, expanded retrieval evaluation & legacy test modernization (`backend/rag/rag_service.py`, `backend/rag/evaluation_cases.json`, `backend/rag/evaluate.py`, `backend/mcp_server.py`, `backend/rag/seed_knowledge.py`, `backend/tests/test_knowledge.py`, `backend/tests/test_rag_functional.py`, `backend/tests/test_rag_integration.py`, `backend/benchmark.py`, `backend/pytest.ini`):**
+  Wrapped retrieved chunks inside sanitized `<retrieved_knowledge>` / `<source>` boundaries with explicit untrusted-data, citation, and approval-bypass guardrails and tag-breakout escaping. Expanded `evaluation_cases.json` from 7 to **22 curated queries** (covering all resource types, negative/out-of-scope queries, and an adversarial prompt-injection document) and added `prompt_isolation_violations` tracking in `evaluate.py`. Delegated `rag_list_documents` and `rag_delete_document` through `SecurityKnowledgeBase`'s locked/journaled methods, deferred live KB import in `seed_knowledge.py`, modernized `test_rag_functional.py`, `test_rag_integration.py`, and `benchmark.py` for offline isolated execution, and enabled both RAG suites in `pytest.ini`.
+- **Verification (5 December 2026):** `compileall`, `bash -n`, and `git diff --check` passed; full backend `pytest` passed (**399 passed, 3 optional real-Chroma skipped** across offline and loopback process-recovery checks); launcher/restore `unittest` passed (**14/14** on macOS); frontend `npm run lint`, `npm test` (**34/34**), and `npm run build` (0 warnings, `48.77 kB` main bundle) all passed.
 
 ## Repeatable deployment, HTTPS proxy & operational alerting (P1.2) — 4 December 2026
 

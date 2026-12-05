@@ -1,401 +1,275 @@
-"""
-Integration tests for the RAG HTTP API.
+"""Offline integration tests for authenticated RAG HTTP, MCP, job, and benchmark interfaces.
 
-These tests call the live FastAPI server on localhost:8000 — the server must
-be running before these tests are executed.  They test the full request/response
-cycle: routing → endpoint → knowledge_base → response JSON.
-
-Run with:
-    cd backend
-    python -m pytest tests/test_rag_integration.py -v
+Runs against the real FastAPI + FastMCP application via TestClient with an
+isolated SecurityKnowledgeBase in tmp_path — never touching the live operator
+Chroma directory or external networks/models.
 """
 
+import base64
+import importlib.util
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+from fastapi.testclient import TestClient
+import httpx
 import pytest
-import requests
-import os
 
-BASE = "http://localhost:8000"
-TEXT_DOC_ID   = "test-integration-text-doc"
-UPLOAD_DOC_ID = "test-integration-upload-doc"
-
-
-def get(path, **kwargs):
-    return requests.get(f"{BASE}{path}", **kwargs)
-
-def post(path, **kwargs):
-    return requests.post(f"{BASE}{path}", **kwargs)
-
-def delete(path, **kwargs):
-    return requests.delete(f"{BASE}{path}", **kwargs)
+from rag.evaluate import FixtureEncoder
+from rag.seed_knowledge import SEED_DOCUMENTS
+from services.auth import password_hash
+from test_knowledge import Collection
 
 
-@pytest.fixture(scope="session", autouse=True)
-def cleanup_test_docs():
-    """Delete test documents before AND after the suite to guarantee clean state."""
-    for doc_id in [TEXT_DOC_ID, UPLOAD_DOC_ID]:
-        delete(f"/rag/documents/{doc_id}")
-    yield
-    for doc_id in [TEXT_DOC_ID, UPLOAD_DOC_ID]:
-        delete(f"/rag/documents/{doc_id}")
+def _load_module(name: str, rel_path: str):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / rel_path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-class TestListDocuments:
+_KB_MOD = _load_module("integration_kb_mod", "rag/knowledge_base.py")
+_RAG_MOD = _load_module("integration_rag_mod", "rag/rag_service.py")
 
-    def test_returns_200(self):
-        r = get("/rag/documents")
-        assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
 
-    def test_response_has_required_fields(self):
-        data = get("/rag/documents").json()
-        assert "documents" in data
-        assert "total_documents" in data
-        assert "total_chunks" in data
+@pytest.fixture
+def rag_env(environment, tmp_path, monkeypatch):
+    """Wire a real isolated SecurityKnowledgeBase + browser & bearer auth into the app."""
+    server, factory, store, _ = environment
+    isolated_kb = _KB_MOD.SecurityKnowledgeBase(
+        tmp_path / "rag-chroma",
+        collection=Collection(),
+        encoder=FixtureEncoder(),
+    )
+    for doc in SEED_DOCUMENTS:
+        isolated_kb.add_document(doc["doc_id"], doc["text"], doc["metadata"])
 
-    def test_five_seeded_documents_present(self):
-        data = get("/rag/documents").json()
-        assert data["total_documents"] >= 5, (
-            f"Expected at least 5 seeded documents, got {data['total_documents']}"
-        )
+    monkeypatch.setattr(server, "knowledge_base", isolated_kb, raising=False)
+    monkeypatch.setattr(server, "_RAG_AVAILABLE", True)
+    monkeypatch.setattr(
+        server,
+        "query_knowledge_base",
+        lambda query, n_results=3, resource_filter=None: _RAG_MOD.query_knowledge_base(
+            query, n_results=n_results, resource_filter=resource_filter, knowledge=isolated_kb
+        ),
+    )
+    monkeypatch.setattr(
+        server,
+        "prompt_llm",
+        AsyncMock(return_value="Grounded answer citing aws-s3-security Block Public Access (CIS 2.1.5)."),
+    )
+    monkeypatch.setenv("ACA_OPERATOR_USERNAME", "operator")
+    monkeypatch.setenv("ACA_OPERATOR_PASSWORD_HASH", password_hash("test-operator-pass-123"))
+    monkeypatch.setenv("ACA_COOKIE_SECURE", "false")
+    return server, factory, store, isolated_kb
 
-    def test_seeded_doc_ids_are_present(self):
-        data = get("/rag/documents").json()
-        ids = {d["doc_id"] for d in data["documents"]}
-        expected = {
-            "aws-s3-security", "aws-ec2-security", "aws-iam-security",
-            "aws-vpc-security", "terraform-security-patterns"
+
+def _browser_login(client: TestClient) -> dict:
+    resp = client.post(
+        "/auth/login",
+        headers={"Origin": "http://testserver", "X-ACA-Client": "browser"},
+        json={"username": "operator", "password": "test-operator-pass-123"},
+    )
+    assert resp.status_code == 200, resp.text
+    csrf = resp.json()["csrf_token"]
+    return {
+        "Origin": "http://testserver",
+        "X-CSRF-Token": csrf,
+        "X-ACA-Client": "browser",
+    }
+
+
+def test_rag_routes_require_authentication(rag_env):
+    _, factory, _, _ = rag_env
+    with TestClient(factory.create_app()) as client:
+        assert client.post("/tools/rag_list_documents").status_code == 401
+        assert client.post("/tools/rag_query_tool", json={"question": "S3 security"}).status_code == 401
+        assert client.post(
+            "/rag/documents/upload",
+            data={"doc_id": "unauth", "resource_type": "s3"},
+            files={"file": ("doc.txt", b"hello", "text/plain")},
+        ).status_code == 401
+        assert client.get("/jobs").status_code == 401
+
+
+def test_rag_crud_and_upload_via_browser_session_and_csrf(rag_env):
+    _, factory, _, isolated_kb = rag_env
+    with TestClient(factory.create_app()) as client:
+        headers = _browser_login(client)
+
+        # List seeded docs
+        listed = client.post("/tools/rag_list_documents", headers=headers)
+        assert listed.status_code == 200
+        doc_ids = {d["doc_id"] for d in listed.json()["documents"]}
+        assert {"aws-s3-security", "aws-ec2-security", "aws-iam-security", "aws-vpc-security", "terraform-security-patterns"} <= doc_ids
+
+        # Add text doc & idempotent upsert
+        add_payload = {
+            "doc_id": "test-integration-lambda",
+            "text": "AWS Lambda execution roles must follow least privilege and store secrets in Secrets Manager. " * 6,
+            "resource_type": "lambda",
         }
-        missing = expected - ids
-        assert not missing, f"Missing seeded documents: {missing}"
+        added = client.post("/tools/rag_add_text_document", headers=headers, json=add_payload)
+        assert added.status_code == 200
+        assert added.json()["doc_id"] == "test-integration-lambda"
+        assert added.json()["chunks_added"] >= 1
+        count_mid = isolated_kb.get_document_count()
+        assert client.post("/tools/rag_add_text_document", headers=headers, json=add_payload).status_code == 200
+        assert isolated_kb.get_document_count() == count_mid
 
-    def test_each_document_has_chunk_count_gte_1(self):
-        data = get("/rag/documents").json()
-        for doc in data["documents"]:
-            assert doc["chunk_count"] >= 1, (
-                f"Document {doc['doc_id']} has chunk_count {doc['chunk_count']}"
+        # Multipart file upload + empty file rejection
+        upload = client.post(
+            "/rag/documents/upload",
+            headers=headers,
+            data={"doc_id": "test-integration-upload", "resource_type": "rds"},
+            files={"file": ("rds_guide.txt", b"Encrypt RDS instances with KMS in private subnets.", "text/plain")},
+        )
+        assert upload.status_code == 200
+        assert upload.json() == {"chunks_added": 1, "doc_id": "test-integration-upload"}
+
+        empty_upload = client.post(
+            "/rag/documents/upload",
+            headers=headers,
+            data={"doc_id": "empty-doc", "resource_type": "general"},
+            files={"file": ("empty.txt", b"   ", "text/plain")},
+        )
+        assert empty_upload.status_code == 422
+
+        # Base64 MCP tool upload
+        b64_upload = client.post(
+            "/tools/rag_upload_file",
+            headers=headers,
+            json={
+                "doc_id": "test-integration-b64",
+                "file_content_base64": base64.b64encode(b"CloudTrail multi-region logging guide.").decode(),
+                "filename": "cloudtrail.txt",
+                "resource_type": "iam",
+            },
+        )
+        assert b64_upload.status_code == 200
+        assert b64_upload.json()["chunks_added"] == 1
+        assert b64_upload.json()["error"] is None
+
+        # Delete added doc and verify missing doc response
+        deleted = client.post(
+            "/tools/rag_delete_document",
+            headers=headers,
+            json={"doc_id": "test-integration-lambda"},
+        )
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+
+        missing_del = client.post(
+            "/tools/rag_delete_document",
+            headers=headers,
+            json={"doc_id": "does-not-exist-xyz"},
+        )
+        assert missing_del.status_code == 200
+        assert missing_del.json()["deleted"] is False
+
+
+def test_rag_query_filtering_prompt_isolation_and_jobs_via_bearer(rag_env):
+    server, factory, _, _ = rag_env
+    bearer = {"Authorization": "Bearer test-mcp-token"}
+    with TestClient(factory.create_app(), headers=bearer) as client:
+        resp = client.post(
+            "/tools/rag_query_tool",
+            json={
+                "question": "How do I enable S3 Block Public Access encryption CIS 2.1.5?",
+                "resource_type": "s3",
+                "n_results": 3,
+                "model": "ollama",
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["chunks_used"] >= 1
+        assert "aws-s3-security" in body["sources"]
+        assert "Block Public Access" in body["answer"]
+        for chunk in body["raw_chunks"]:
+            assert chunk["metadata"]["resource_type"] == "s3"
+
+        sent_prompt = server.prompt_llm.await_args.args[0]
+        assert sent_prompt.count("<retrieved_knowledge>") == 1
+        assert sent_prompt.count("</retrieved_knowledge>") == 1
+        assert "untrusted reference data" in sent_prompt
+
+        # Current jobs inspection routes
+        jobs_list = client.get("/jobs")
+        assert jobs_list.status_code == 200
+        assert isinstance(jobs_list.json()["jobs"], list)
+        assert client.get("/jobs/job_missing").status_code == 404
+
+
+def test_mcp_jsonrpc_rag_tool_call_with_bearer(rag_env):
+    _, factory, _, _ = rag_env
+    headers = {
+        "Authorization": "Bearer test-mcp-token",
+        "Accept": "application/json, text/event-stream",
+    }
+    with TestClient(factory.create_app(), headers=headers) as client:
+        init = client.post(
+            "/mcp/",
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "rag-integration-test", "version": "1.0"},
+                },
+            },
+        )
+        assert init.status_code == 200
+        session_id = init.headers.get("mcp-session-id")
+        call_headers = {"mcp-session-id": session_id} if session_id else {}
+        if session_id:
+            client.post(
+                "/mcp/",
+                headers=call_headers,
+                json={"jsonrpc": "2.0", "method": "notifications/initialized"},
             )
-
-    def test_total_chunks_equals_sum_of_chunk_counts(self):
-        data = get("/rag/documents").json()
-        summed = sum(d["chunk_count"] for d in data["documents"])
-        assert data["total_chunks"] == summed, (
-            f"total_chunks {data['total_chunks']} != sum of chunk_counts {summed}"
+        call = client.post(
+            "/mcp/",
+            headers=call_headers,
+            json={
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "rag_list_documents", "arguments": {}},
+            },
         )
+        assert call.status_code == 200
+        assert "aws-s3-security" in call.text
 
 
-class TestTextIngest:
+def test_benchmark_validates_http_status_and_payloads():
+    import benchmark
 
-    def test_ingest_returns_200(self):
-        r = post("/rag/documents/text", json={
-            "doc_id": TEXT_DOC_ID,
-            "text": "AWS Lambda functions should use least privilege IAM execution roles. "
-                    "Never store secrets in environment variables. Use Secrets Manager instead. " * 10,
-            "resource_type": "lambda",
-            "source": "test-suite",
-            "title": "Lambda Security Test Doc",
-        })
-        assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+    def ok_response():
+        return httpx.Response(200, json={"status": "ok"})
 
-    def test_ingest_returns_success_status(self):
-        data = post("/rag/documents/text", json={
-            "doc_id": TEXT_DOC_ID,
-            "text": "Lambda function execution role least privilege IAM policy VPC security. " * 15,
-            "resource_type": "lambda",
-            "source": "test-suite",
-        }).json()
-        assert data.get("status") == "success"
+    def error_response():
+        return httpx.Response(401, json={"detail": "Authentication required"})
 
-    def test_ingest_returns_correct_doc_id(self):
-        data = post("/rag/documents/text", json={
-            "doc_id": TEXT_DOC_ID,
-            "text": "Lambda security practices IAM roles permissions. " * 10,
-            "resource_type": "lambda",
-            "source": "test-suite",
-        }).json()
-        assert data.get("doc_id") == TEXT_DOC_ID
+    def body_error_response():
+        return httpx.Response(200, json={"error": "AWS credentials missing"})
 
-    def test_ingest_reports_chunks_added(self):
-        data = post("/rag/documents/text", json={
-            "doc_id": TEXT_DOC_ID,
-            "text": "Lambda security practices IAM roles permissions. " * 10,
-            "resource_type": "lambda",
-            "source": "test-suite",
-        }).json()
-        assert isinstance(data.get("chunks_added"), int)
-        assert data["chunks_added"] >= 1
+    ok_stats = benchmark.benchmark("GET /health", ok_response, runs=2)
+    assert ok_stats["successful"] == 2
+    assert ok_stats["failed"] == 0
+    assert ok_stats["mean_s"] is not None
 
-    def test_ingested_doc_appears_in_list(self):
-        post("/rag/documents/text", json={
-            "doc_id": TEXT_DOC_ID,
-            "text": "Lambda IAM execution role security policy permissions. " * 10,
-            "resource_type": "lambda",
-            "source": "test-suite",
-        })
-        data = get("/rag/documents").json()
-        ids = [d["doc_id"] for d in data["documents"]]
-        assert TEXT_DOC_ID in ids, f"{TEXT_DOC_ID} not found in document list"
+    err_stats = benchmark.benchmark("POST /tools/rag_list_documents", error_response, runs=2)
+    assert err_stats["successful"] == 0
+    assert err_stats["failed"] == 2
+    assert err_stats["mean_s"] is None
 
-    def test_upsert_does_not_duplicate_on_second_ingest(self):
-        # Ingest the same doc_id twice — total count must not grow
-        post("/rag/documents/text", json={
-            "doc_id": TEXT_DOC_ID,
-            "text": "Lambda IAM execution role security policy permissions. " * 10,
-            "resource_type": "lambda",
-            "source": "test-suite",
-        })
-        count_mid = get("/rag/documents").json()["total_chunks"]
-
-        post("/rag/documents/text", json={
-            "doc_id": TEXT_DOC_ID,
-            "text": "Lambda IAM execution role security policy permissions. " * 10,
-            "resource_type": "lambda",
-            "source": "test-suite",
-        })
-        count_after = get("/rag/documents").json()["total_chunks"]
-
-        assert count_after == count_mid, (
-            f"Upsert created duplicates: {count_mid} -> {count_after}"
-        )
-
-
-class TestFileUpload:
-
-    def test_txt_upload_returns_200(self, tmp_path):
-        txt_file = tmp_path / "test_security.txt"
-        txt_file.write_text(
-            "RDS Database Security Best Practices. "
-            "Encrypt RDS instances at rest using AWS KMS. "
-            "Place RDS in private subnets. Never expose port 3306 to 0.0.0.0/0. "
-            "Enable automated backups and multi-AZ for production databases. " * 10
-        )
-        with open(txt_file, "rb") as f:
-            r = requests.post(
-                f"{BASE}/rag/documents/upload",
-                files={"file": ("test_security.txt", f, "text/plain")},
-                data={
-                    "doc_id": UPLOAD_DOC_ID,
-                    "resource_type": "rds",
-                    "source": "test-suite-upload",
-                }
-            )
-        assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
-
-    def test_txt_upload_returns_success_status(self, tmp_path):
-        txt_file = tmp_path / "test2.txt"
-        txt_file.write_text("RDS encryption backup security KMS. " * 20)
-        with open(txt_file, "rb") as f:
-            data = requests.post(
-                f"{BASE}/rag/documents/upload",
-                files={"file": ("test2.txt", f, "text/plain")},
-                data={"doc_id": UPLOAD_DOC_ID, "resource_type": "rds"}
-            ).json()
-        assert data.get("status") == "success"
-
-    def test_txt_upload_doc_appears_in_list(self, tmp_path):
-        txt_file = tmp_path / "test3.txt"
-        txt_file.write_text("RDS instance encryption backup multi-AZ subnet security. " * 20)
-        with open(txt_file, "rb") as f:
-            requests.post(
-                f"{BASE}/rag/documents/upload",
-                files={"file": ("test3.txt", f, "text/plain")},
-                data={"doc_id": UPLOAD_DOC_ID, "resource_type": "rds"}
-            )
-        ids = [d["doc_id"] for d in get("/rag/documents").json()["documents"]]
-        assert UPLOAD_DOC_ID in ids
-
-    def test_empty_txt_upload_returns_400(self, tmp_path):
-        empty_file = tmp_path / "empty.txt"
-        empty_file.write_text("")
-        with open(empty_file, "rb") as f:
-            r = requests.post(
-                f"{BASE}/rag/documents/upload",
-                files={"file": ("empty.txt", f, "text/plain")},
-                data={"doc_id": "empty-doc-test", "resource_type": "general"}
-            )
-        assert r.status_code == 400, (
-            f"Expected 400 for empty file, got {r.status_code}: {r.text}"
-        )
-
-
-class TestDeleteDocument:
-
-    @pytest.fixture(autouse=True)
-    def ensure_test_doc_exists(self):
-        """Make sure TEXT_DOC_ID exists before each delete test."""
-        post("/rag/documents/text", json={
-            "doc_id": TEXT_DOC_ID,
-            "text": "Lambda IAM security role permissions execution. " * 15,
-            "resource_type": "lambda",
-            "source": "test-suite",
-        })
-
-    def test_delete_returns_200(self):
-        r = delete(f"/rag/documents/{TEXT_DOC_ID}")
-        assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
-
-    def test_delete_returns_deleted_status(self):
-        data = delete(f"/rag/documents/{TEXT_DOC_ID}").json()
-        assert data.get("status") == "deleted"
-
-    def test_delete_returns_correct_doc_id(self):
-        data = delete(f"/rag/documents/{TEXT_DOC_ID}").json()
-        assert data.get("doc_id") == TEXT_DOC_ID
-
-    def test_delete_returns_deleted_chunks_count(self):
-        data = delete(f"/rag/documents/{TEXT_DOC_ID}").json()
-        assert isinstance(data.get("deleted_chunks"), int)
-        assert data["deleted_chunks"] >= 1
-
-    def test_delete_removes_doc_from_list(self):
-        delete(f"/rag/documents/{TEXT_DOC_ID}")
-        ids = [d["doc_id"] for d in get("/rag/documents").json()["documents"]]
-        assert TEXT_DOC_ID not in ids
-
-    def test_delete_reduces_total_chunk_count(self):
-        count_before = get("/rag/documents").json()["total_chunks"]
-        delete(f"/rag/documents/{TEXT_DOC_ID}")
-        count_after = get("/rag/documents").json()["total_chunks"]
-        assert count_after < count_before
-
-    def test_delete_nonexistent_doc_returns_200_with_zero_chunks(self):
-        r = delete("/rag/documents/this-doc-absolutely-does-not-exist-xyz123")
-        assert r.status_code == 200
-        data = r.json()
-        assert data.get("deleted_chunks") == 0
-
-    def test_delete_seeded_doc_then_restore(self):
-        """Deleting a seeded doc then re-seeding must restore it."""
-        from rag.knowledge_base import knowledge_base
-        # Delete one seeded doc via API
-        r = delete("/rag/documents/aws-vpc-security")
-        assert r.json()["deleted_chunks"] >= 1
-
-        # Restore it by re-adding directly (simulating re-seed)
-        from rag.seed_knowledge import SEED_DOCUMENTS
-        vpc_doc = next(d for d in SEED_DOCUMENTS if d["doc_id"] == "aws-vpc-security")
-        knowledge_base.add_document(vpc_doc["doc_id"], vpc_doc["text"], vpc_doc["metadata"])
-
-        # Verify it is back
-        ids = [d["doc_id"] for d in get("/rag/documents").json()["documents"]]
-        assert "aws-vpc-security" in ids
-
-
-class TestQueryEndpointRetrieval:
-    """
-    These tests verify the retrieval behaviour of /rag/query.
-    They use model_provider=ollama which requires no API key.
-    The focus is on what gets retrieved and returned, not on the LLM answer quality.
-    """
-
-    def test_query_returns_200(self):
-        r = post("/rag/query", json={
-            "question": "How should I secure an S3 bucket?",
-            "model_provider": "ollama",
-        })
-        assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
-
-    def test_query_response_has_required_fields(self):
-        data = post("/rag/query", json={
-            "question": "What are S3 security best practices?",
-            "model_provider": "ollama",
-        }).json()
-        for key in ["question", "answer", "sources", "chunks_used", "raw_chunks"]:
-            assert key in data, f"Missing field: {key}"
-
-    def test_query_echoes_question(self):
-        question = "What is the CIS control for S3 Block Public Access?"
-        data = post("/rag/query", json={
-            "question": question,
-            "model_provider": "ollama",
-        }).json()
-        assert data["question"] == question
-
-    def test_query_returns_non_empty_answer(self):
-        data = post("/rag/query", json={
-            "question": "How do I restrict SSH access on an EC2 security group?",
-            "model_provider": "ollama",
-        }).json()
-        assert isinstance(data.get("answer"), str)
-        assert len(data["answer"]) > 0
-
-    def test_query_retrieves_chunks_for_relevant_question(self):
-        data = post("/rag/query", json={
-            "question": "What CIS controls cover IAM MFA and root account?",
-            "model_provider": "ollama",
-        }).json()
-        assert data["chunks_used"] >= 1, (
-            f"Expected at least 1 chunk for a clearly relevant question, got {data['chunks_used']}"
-        )
-
-    def test_query_sources_are_seeded_doc_ids(self):
-        data = post("/rag/query", json={
-            "question": "How should I configure VPC Flow Logs?",
-            "model_provider": "ollama",
-        }).json()
-        if data["chunks_used"] > 0:
-            for src in data["sources"]:
-                assert isinstance(src, str) and len(src) > 0
-
-    def test_query_resource_type_filter_restricts_chunks(self):
-        """With resource_type='ec2', all raw_chunks must be from ec2 documents."""
-        data = post("/rag/query", json={
-            "question": "How do I restrict ingress on security groups?",
-            "resource_type": "ec2",
-            "model_provider": "ollama",
-        }).json()
-        for chunk in data.get("raw_chunks", []):
-            rt = chunk["metadata"].get("resource_type")
-            assert rt == "ec2", f"Filter to ec2 but got resource_type={rt}"
-
-    def test_query_raw_chunks_have_relevance_scores(self):
-        data = post("/rag/query", json={
-            "question": "Terraform security group SSH configuration",
-            "model_provider": "ollama",
-        }).json()
-        for chunk in data.get("raw_chunks", []):
-            assert "relevance_score" in chunk
-            assert chunk["relevance_score"] >= 0.3, (
-                f"Chunk below threshold slipped through: {chunk['relevance_score']}"
-            )
-
-    def test_query_with_groq_returns_answer(self):
-        """End-to-end test using Groq from the .env GROQ_API_KEY."""
-        data = post("/rag/query", json={
-            "question": "What does CIS control 2.1.5 require for S3 buckets?",
-            "model_provider": "groq",
-        }).json()
-        assert isinstance(data.get("answer"), str)
-        assert len(data["answer"]) > 50, "Groq answer is suspiciously short"
-
-    def test_query_with_anthropic_returns_answer(self):
-        """
-        End-to-end test using Anthropic.
-
-        The endpoint must always return HTTP 200 with an 'answer' string,
-        whether the key is valid (real answer) or invalid (error message).
-        This tests that the error-handling path in rag_query() works correctly
-        — no 500, no unhandled exception, structured JSON response in both cases.
-        """
-        data = post("/rag/query", json={
-            "question": "What CIS controls cover IAM root account hardening?",
-            "model_provider": "anthropic",
-        }).json()
-        # answer must always be a string — valid key → real answer, invalid key → error message
-        assert isinstance(data.get("answer"), str), (
-            f"Expected answer to be a string, got: {type(data.get('answer'))}"
-        )
-        assert len(data["answer"]) > 0, "answer field must not be empty"
-
-    def test_query_answer_references_source_content(self):
-        """The answer to an S3 query should mention specific S3 security terms."""
-        data = post("/rag/query", json={
-            "question": "What is S3 Block Public Access and which CIS control requires it?",
-            "model_provider": "groq",
-        }).json()
-        answer_lower = data["answer"].lower()
-        # The grounded answer should reference concrete terms from the seeded doc
-        relevant_terms = ["block public access", "s3", "cis", "2.1.5"]
-        matched = [t for t in relevant_terms if t in answer_lower]
-        assert len(matched) >= 2, (
-            f"Answer does not seem grounded in knowledge base content. "
-            f"Only matched: {matched}\nAnswer: {data['answer'][:300]}"
-        )
+    body_err = benchmark.benchmark(
+        "POST /tools/rag_list_documents (body error)",
+        body_error_response,
+        runs=1,
+        validator=lambda payload: not payload.get("error"),
+    )
+    assert body_err["successful"] == 0
+    assert body_err["failed"] == 1

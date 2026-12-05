@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import shutil
 import signal
 import socket
 import subprocess
@@ -204,6 +205,27 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(process.wait(timeout=4), 0, output.read_text())
         self.assertEqual(self.records(), [])
         self.assertFalse((self.root/'.dev').exists())
+
+    def test_help_and_portable_fallback_without_setsid_and_flock(self):
+        help_proc = subprocess.run(['bash', str(self.root/'scripts/dev.sh'), '--help'],
+                                   capture_output=True, text=True, check=False)
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertIn('Usage: ./scripts/dev.sh', help_proc.stdout)
+        nobin = self.root / 'portablebin'
+        nobin.mkdir()
+        for cmd in ('bash', 'curl', 'tail', 'python3', 'uname', 'env', 'dirname', 'mkdir', 'mktemp', 'sleep'):
+            found = shutil.which(cmd)
+            if found:
+                (nobin / cmd).symlink_to(found)
+        portable_path = str(self.root / 'fakebin') + os.pathsep + str(nobin)
+        first, output = self.start(PATH=portable_path)
+        self.wait_text(first, output, 'Ready: http://localhost:')
+        second, second_output = self.start(PATH=portable_path)
+        self.assertNotEqual(second.wait(timeout=4), 0)
+        self.assertIn('Another dev.sh run', second_output.read_text())
+        first.send_signal(signal.SIGINT)
+        self.assertEqual(first.wait(timeout=6), 130, output.read_text())
+        self.assert_children_gone()
 
 
 class ConfigurationTests(unittest.TestCase):

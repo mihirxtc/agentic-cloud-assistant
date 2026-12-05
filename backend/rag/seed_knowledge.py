@@ -5,9 +5,6 @@ import os
 # Allow running as: python -m rag.seed_knowledge from the backend/ directory.
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
-from rag.knowledge_base import knowledge_base
-
-logging.basicConfig(level=logging.INFO, format="%(message)s")
 logger = logging.getLogger(__name__)
 
 SEED_DOCUMENTS = [
@@ -239,14 +236,17 @@ resource "aws_iam_role" "app_role" {
     },
 ]
 
-def seed_all() -> None:
+def seed_all(kb=None) -> None:
+    if kb is None:
+        from rag.knowledge_base import knowledge_base as kb
+
     logger.info("=" * 60)
     logger.info("Seeding AWS security knowledge base...")
     logger.info("=" * 60)
 
     total_chunks = 0
     for doc in SEED_DOCUMENTS:
-        result = knowledge_base.add_document(
+        result = kb.add_document(
             doc_id=doc["doc_id"],
             text=doc["text"],
             metadata=doc["metadata"],
@@ -266,7 +266,7 @@ def seed_all() -> None:
     logger.info("\nSpot-check search results:")
 
     q1 = "How do I fix an S3 bucket that is publicly accessible?"
-    r1 = knowledge_base.search(q1, n_results=1)
+    r1 = kb.search(q1, n_results=1)
     logger.info(f"\n  Query : {q1}")
     if r1:
         logger.info(f"  Score : {r1[0]['relevance_score']}")
@@ -275,7 +275,7 @@ def seed_all() -> None:
         logger.info(f"  Text  : {r1[0]['text'][:120]}...")
 
     q2 = "What CIS control covers SSH port open to the internet?"
-    r2 = knowledge_base.search(q2, n_results=1)
+    r2 = kb.search(q2, n_results=1)
     logger.info(f"\n  Query : {q2}")
     if r2:
         logger.info(f"  Score : {r2[0]['relevance_score']}")
@@ -287,4 +287,5 @@ def seed_all() -> None:
 
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
     seed_all()

@@ -94,7 +94,7 @@ The launcher starts the API, worker and frontend together at <http://localhost:5
 Use `./scripts/dev.sh --check` for preflight; Ctrl+C stops this run.
 
 See [run_instructions.md](run_instructions.md) for the walkthrough and
-[local launcher details](docs/operations.md#quick-local-start-linux) for options.
+[local launcher details](docs/operations.md#quick-local-start-macos-and-linux) for options.
 Terraform also requires the separate
 [runner setup](docs/operations.md#initial-runner-setup).
 
