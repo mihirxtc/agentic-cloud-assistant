@@ -1,0 +1,16 @@
+---
+description: Two-machine Git sync workflow (macOS + Omarchy Linux) and core project safety guardrails
+alwaysApply: true
+---
+
+# Two-Machine Git Sync & Project Guardrails
+
+Follow the full instructions in `AGENTS.md` at the repository root:
+
+- **Never commit directly to `main`.** Keep `main` as a fast-forward mirror of `origin/main` (`pull.ff = only`).
+- **Start of session:** `git fetch --prune`, sync `main` (`git pull --ff-only origin main`), then branch (`git checkout -b <branch>`) or pull your active feature branch.
+- **End of session / before switching laptops:** commit all work to the feature branch and push (`git push -u origin HEAD`).
+- **After PR merge:** `git checkout main && git pull --ff-only origin main && git branch -d <branch>`.
+- **Remote:** always use SSH (`git@github.com:mihirxtc/agentic-cloud-assistant.git`) and the same GitHub `user.name`/`user.email` on both machines.
+- **Never commit machine-local/secret files** (`backend/.env`, `.venv/`, `frontend/node_modules/`, `backend/data/`, `chroma_db/`, `secrets/`, `backend/runner/config.json`, `.dev/`).
+- **Guardrails:** never bypass auth/CSRF/approval digests/target locks/Terraform policy, and never run live AWS mutations without explicit operator confirmation.
