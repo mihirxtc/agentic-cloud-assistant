@@ -1,11 +1,27 @@
 import { useState, useEffect, Fragment } from 'react'
 import ActionReview from '../ui/ActionReview'
 import { callTool } from '../../api/mcpClient'
+import { downloadEvidenceReport } from '../../api/reports'
 
 export default function ExecutionHistoryPanel() {
-  const [items,   setItems]   = useState(null)
-  const [loading, setLoading] = useState(false)
-  const [open,    setOpen]    = useState(null)
+  const [items,      setItems]      = useState(null)
+  const [loading,    setLoading]    = useState(false)
+  const [open,       setOpen]       = useState(null)
+  const [exporting,  setExporting]  = useState('')
+  const [exportErr,  setExportErr]  = useState('')
+
+  const handleExport = async (executionId, format) => {
+    const key = `${executionId}:${format}`
+    setExporting(key)
+    setExportErr('')
+    try {
+      await downloadEvidenceReport({ executionId, format })
+    } catch (error) {
+      setExportErr(error?.message || 'Unable to export evidence report.')
+    } finally {
+      setExporting('')
+    }
+  }
 
   const load = async () => {
     setLoading(true)
@@ -90,12 +106,35 @@ export default function ExecutionHistoryPanel() {
                     {isOpen && (
                       <tr>
                         <td colSpan={5} style={{ background: 'var(--bg-elevated)', padding: 16, overflow: 'hidden' }}>
-                          <div style={{ color: 'var(--text-muted)', fontSize: 10, textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 4 }}>
-                            Execution ID
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12 }}>
+                            <div>
+                              <div style={{ color: 'var(--text-muted)', fontSize: 10, textTransform: 'uppercase', letterSpacing: '0.08em', marginBottom: 4 }}>
+                                Execution ID
+                              </div>
+                              <div className="mono" style={{ color: 'var(--text-secondary)', fontSize: 12 }}>
+                                {id}
+                              </div>
+                            </div>
+                            <div style={{ display: 'flex', gap: 8 }}>
+                              <button
+                                type="button"
+                                className="aca-btn-ghost small"
+                                disabled={Boolean(exporting)}
+                                onClick={() => handleExport(id, 'markdown')}
+                              >
+                                {exporting === `${id}:markdown` ? 'Exporting…' : 'Export Evidence (.md)'}
+                              </button>
+                              <button
+                                type="button"
+                                className="aca-btn-ghost small"
+                                disabled={Boolean(exporting)}
+                                onClick={() => handleExport(id, 'json')}
+                              >
+                                {exporting === `${id}:json` ? 'Exporting…' : 'Export JSON'}
+                              </button>
+                            </div>
                           </div>
-                          <div className="mono" style={{ color: 'var(--text-secondary)', fontSize: 12, marginBottom: 12 }}>
-                            {id}
-                          </div>
+                          {exportErr && <p role="alert" style={{ color: 'var(--error)', fontSize: 12, marginTop: 0 }}>{exportErr}</p>}
                           <div className="mono" style={{ color: 'var(--text-secondary)', fontSize: 12, marginBottom: 12 }}>
                             {x.aws_identity ? `AWS ${x.aws_identity.account_id} · ${x.aws_identity.region}` : 'Legacy execution: account and region are unverified'}
                           </div>

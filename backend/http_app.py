@@ -142,6 +142,46 @@ def create_app():
         report = evaluate_alerts(store)
         return JSONResponse(report, status_code=503 if report['status'] == 'critical' else 200)
 
+    @app.get('/reports/evidence', tags=['Reports'], summary='Export a redacted before/after workflow evidence report')
+    def export_evidence(
+        execution_id: str = '',
+        before_scan_id: str = '',
+        after_scan_id: str = '',
+        format: str = 'markdown',
+        download: bool = False,
+    ):
+        import re as _re
+        from services.evidence_report import build_evidence_report, render_markdown_report
+
+        fmt = (format or 'markdown').strip().lower()
+        if fmt not in ('markdown', 'json'):
+            raise HTTPException(status_code=400, detail="format must be 'markdown' or 'json'")
+        try:
+            report = build_evidence_report(
+                store,
+                execution_id=execution_id.strip() or None,
+                before_scan_id=before_scan_id.strip() or None,
+                after_scan_id=after_scan_id.strip() or None,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error).strip("'\"")) from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+
+        label = execution_id.strip() or before_scan_id.strip() or after_scan_id.strip() or 'report'
+        safe_label = _re.sub(r'[^A-Za-z0-9_.-]+', '_', label)[:80]
+        ext = 'json' if fmt == 'json' else 'md'
+        headers = {'X-Content-Type-Options': 'nosniff'}
+        if download:
+            headers['Content-Disposition'] = f'attachment; filename="aca-evidence-{safe_label}.{ext}"'
+        if fmt == 'json':
+            return JSONResponse(report, headers=headers)
+        return Response(
+            content=render_markdown_report(report),
+            media_type='text/markdown; charset=utf-8',
+            headers=headers,
+        )
+
     @app.get('/jobs', tags=['Jobs'])
     def list_jobs(limit: int = 50):
         from services.jobs import Jobs

@@ -2,6 +2,46 @@
 
 Updated: **5 December 2026** (UTC).
 
+## Workflow evidence report export (P1.3) — 5 December 2026
+
+Implemented `P1.3` readable, redacted before/after workflow evidence reporting on top of
+`031b85b`:
+
+- **Evidence report builder & Markdown renderer (`backend/services/evidence_report.py`, `backend/services/logging_config.py`, `backend/services/storage.py`, `backend/services/action_service.py`):**
+  Added `build_evidence_report(...)`, `render_markdown_report(...)`, and the CLI
+  (`python -m services.evidence_report [--execution-id ID | --latest] [--format markdown|json] [--output PATH]`
+  writing `0600` files). Persisted sanitized confirmed finding summaries, severity counts,
+  `health_score`, and `recorded_at` inside SQLite `scans` without storing raw AWS
+  inventory, and linked `agent_run` Terraform proposals to their triggering `scan_id`.
+  Extracted shared `redact_text(...)` in `logging_config.py` and added `redact_sensitive_text(...)`
+  to scrub credentials, tokens, PEM keys, URL passwords, SSH public keys, sensitive HCL
+  fields, and private/internal IPv4/IPv6 addresses and non-public CIDRs while preserving
+  public `0.0.0.0/0` and `::/0` exposure evidence. Enforced accurate deterministic wording
+  for partial/failed scans (omitting check scores, listing unknown/uninspected areas, never
+  claiming remediation from uninspected areas) and uncertain/failed outcomes (explicitly
+  preserving target-lock warnings even when a post-change rescan observes zero findings).
+- **Authenticated HTTP, MCP & proxy wiring (`backend/http_app.py`, `backend/mcp_server.py`, `frontend/nginx.conf`, `frontend/vite.config.js`):**
+  Added authenticated `GET /reports/evidence` (`Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff`, optional `download=true` attachment header with
+  sanitized filenames), the `export_evidence_report` MCP tool, and `/reports` reverse-proxy
+  routes in Nginx and Vite.
+- **Frontend export UI (`frontend/src/api/reports.js`, `frontend/src/components/panels/ExecutionHistoryPanel.jsx`, `frontend/tests/reports.test.js`):**
+  Added **Export Evidence (.md)** and **Export JSON** download buttons to expanded
+  executions in **Execution History** backed by `authFetch`, plus 3 frontend unit tests.
+- **Tests & documentation (`backend/tests/test_evidence_report.py`, `backend/pytest.ini`, `docs/operations.md`):**
+  Added 5 offline end-to-end and unit tests verifying completed before/after workflows,
+  unflagged inventory/credential/private-CIDR redaction, partial scans, uncertain outcomes
+  with post-change rescans, rejected/legacy/error cases, and `0600` CLI output; documented
+  CLI/HTTP/UI export usage and redaction boundaries in `docs/operations.md`.
+- **Verification (5 December 2026):** `compileall`, `bash -n`, and `git diff --check`
+  passed; full backend `pytest` passed (**404 passed, 3 optional real-Chroma skipped** in
+  temporary Python 3.11 locked test env `/tmp/aca-p13-venv`, `.venv` untouched); launcher
+  and restore `unittest` passed (**14/14**); frontend `npm run lint`, `npm test`
+  (**37/37**), and `npm run build` (**0 warnings**, `59.13 kB` main chunk) all passed.
+- **Remaining release gates:** Live sandbox AWS acceptance (`P0.3`, specification in
+  `docs/sandbox-acceptance.md`), live production AI/RAG verification + backend lockfile
+  refresh (`P0.4`), and clean-host release rehearsal + release tag (`P1.4`).
+
 ## Cross-platform launcher, frontend bundle/timeout hardening & RAG prompt-injection defense — 5 December 2026
 
 Completed three iterative hardening increments on top of `P1.2`:

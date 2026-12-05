@@ -42,26 +42,38 @@ def _redact_value(match):
     return match["label"] + _REDACTED
 
 
+def configured_secret_pattern():
+    secrets = {value for name in _SECRET_ENV if len(value := os.getenv(name, "")) >= 8}
+    return re.compile(
+        "|".join(re.escape(value) for value in sorted(secrets, key=len, reverse=True))
+    ) if secrets else None
+
+
+def redact_text(text: str, configured_secrets=None) -> str:
+    """Scrub PEM keys, URL credentials, labeled secrets, tokens, and env secrets."""
+    if not text:
+        return text
+    rendered = _PEM_PRIVATE_KEY.sub(_REDACTED, str(text))
+    rendered = _URL_CREDENTIALS.sub(rf"\1\2:{_REDACTED}@", rendered)
+    rendered = _LABELED_SECRET.sub(_redact_value, rendered)
+    rendered = _TOKEN.sub(_REDACTED, rendered)
+    pattern = configured_secrets if configured_secrets is not None else configured_secret_pattern()
+    if pattern:
+        rendered = pattern.sub(_REDACTED, rendered)
+    return rendered
+
+
 class RedactingFormatter(logging.Formatter):
     """Keep the handler's presentation and scrub the fully rendered record."""
 
     def __init__(self, formatter):
         super().__init__()
         self.formatter = formatter or logging.Formatter()
-        secrets = {value for name in _SECRET_ENV if len(value := os.getenv(name, "")) >= 8}
-        self.configured_secrets = re.compile(
-            "|".join(re.escape(value) for value in sorted(secrets, key=len, reverse=True))
-        ) if secrets else None
+        self.configured_secrets = configured_secret_pattern()
 
     def format(self, record):
         rendered = self.formatter.format(record)
-        rendered = _PEM_PRIVATE_KEY.sub(_REDACTED, rendered)
-        rendered = _URL_CREDENTIALS.sub(rf"\1\2:{_REDACTED}@", rendered)
-        rendered = _LABELED_SECRET.sub(_redact_value, rendered)
-        rendered = _TOKEN.sub(_REDACTED, rendered)
-        if self.configured_secrets:
-            rendered = self.configured_secrets.sub(_REDACTED, rendered)
-        return rendered
+        return redact_text(rendered, self.configured_secrets)
 
 
 def configure_logging():
