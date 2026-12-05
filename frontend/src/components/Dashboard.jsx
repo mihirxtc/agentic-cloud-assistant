@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from 'react'
+import { useState, useEffect, useRef, useCallback, lazy, Suspense } from 'react'
 import { useAuth } from '../contexts/useAuth'
 import { useApiKeys } from '../contexts/useApiKeys'
 import { computeHealthScore } from '../utils/scoring'
@@ -6,14 +6,23 @@ import { callTool } from '../api/mcpClient'
 import toast from 'react-hot-toast'
 import JobsPanel from './panels/JobsPanel'
 import Topbar                from './ui/Topbar'
-import InfrastructurePanel   from './panels/InfrastructurePanel'
-import SecurityPanel         from './panels/SecurityPanel'
-import CostPanel             from './panels/CostPanel'
 import ChatPanel             from './panels/ChatPanel'
-import TerraformPanel        from './panels/TerraformPanel'
 import ExecutionHistoryPanel from './panels/ExecutionHistoryPanel'
-import SecurityAgentPanel    from './panels/SecurityAgentPanel'
-import KnowledgeBasePanel    from './panels/KnowledgeBasePanel'
+
+const InfrastructurePanel = lazy(() => import('./panels/InfrastructurePanel'))
+const SecurityPanel       = lazy(() => import('./panels/SecurityPanel'))
+const CostPanel           = lazy(() => import('./panels/CostPanel'))
+const TerraformPanel      = lazy(() => import('./panels/TerraformPanel'))
+const SecurityAgentPanel  = lazy(() => import('./panels/SecurityAgentPanel'))
+const KnowledgeBasePanel  = lazy(() => import('./panels/KnowledgeBasePanel'))
+
+function PanelFallback() {
+  return (
+    <div className="aca-card" role="status" aria-live="polite" style={{ padding: 20, color: 'var(--text-secondary)', fontSize: 12 }}>
+      Loading panel…
+    </div>
+  )
+}
 
 const AUTO_REFRESH_MS = 90_000 // re-scan every 90 s once data is loaded
 
@@ -124,28 +133,40 @@ export default function Dashboard({ onOpenSettings }) {
       </div>
       <div className="aca-grid">
         <fieldset aria-label="AWS operations" disabled={!awsIdentity} style={{ display: 'contents' }}>
+        <Suspense fallback={<PanelFallback />}>
         <InfrastructurePanel
           data={infra} loading={infraLoading}
           onScan={runInfra} lastRefresh={lastRefresh}
         />
+        </Suspense>
+        <Suspense fallback={<PanelFallback />}>
         <SecurityPanel data={security} loading={securityLoading} onScan={runSecurity} onFix={onFix} onDirectFix={onDirectFix} />
+        </Suspense>
+        <Suspense fallback={<PanelFallback />}>
         <CostPanel data={cost} loading={costLoading} onLoad={runCost} />
+        </Suspense>
         <ChatPanel model={keys.model || 'groq'} />
+        <Suspense fallback={<PanelFallback />}>
         <TerraformPanel
           model={keys.model || 'groq'}
           awsRegion={keys.region || 'us-east-1'}
           prefill={prefill} onPrefillConsumed={() => setPrefill(null)}
           onApplyComplete={onInfraChanged}
         />
+        </Suspense>
+        <Suspense fallback={<PanelFallback />}>
         <SecurityAgentPanel
           region={keys.region || 'us-east-1'}
           model={keys.model || 'groq'}
           onApplyComplete={onInfraChanged}
         />
+        </Suspense>
         </fieldset>
         <JobsPanel />
         <ExecutionHistoryPanel />
+        <Suspense fallback={<PanelFallback />}>
         <KnowledgeBasePanel />
+        </Suspense>
       </div>
     </div>
   )

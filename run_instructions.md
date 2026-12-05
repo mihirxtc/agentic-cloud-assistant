@@ -1,11 +1,18 @@
 # Run the app locally
 
-These steps are for Linux. You need `uv`, Node.js 22.12 or newer, npm, and internet access for the initial installation. Python 3.11 is selected automatically by `uv`.
+These steps work on macOS and Linux. You need `uv`, Node.js 22.12 or newer, npm, and internet access for the initial installation. Python 3.11 is selected automatically by `uv`.
+
+On macOS with Homebrew:
+
+```bash
+brew install uv node@22
+export PATH="/opt/homebrew/opt/node@22/bin:$PATH"  # add to ~/.zshrc so Node 22 stays on PATH
+```
 
 ## 1. Open the project
 
 ```bash
-cd /home/mihirxtc/Projects/agentic-cloud-assistant
+cd /path/to/agentic-cloud-assistant
 ```
 
 Run the following commands from this directory.
@@ -85,7 +92,7 @@ Press **Ctrl+C** in the launcher terminal. It allows active work to finish; pres
 For later runs, you only need:
 
 ```bash
-cd /home/mihirxtc/Projects/agentic-cloud-assistant
+cd /path/to/agentic-cloud-assistant
 ./scripts/dev.sh
 ```
 

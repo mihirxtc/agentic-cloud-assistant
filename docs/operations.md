@@ -4,7 +4,7 @@ Detailed setup, security, storage, upgrade and recovery notes for the Agentic
 Cloud Assistant. For a quick overview, see the [README](../README.md).
 Implementation priorities and progress are tracked in [to_improve.md](../to_improve.md).
 
-## Quick local start (Linux)
+## Quick local start (macOS and Linux)
 
 Install `uv`, Node 22.12+ (CI uses Node 22), and npm, then run from the project root:
 
@@ -52,7 +52,7 @@ mutation may require the existing reconciliation workflow. Logs are retained und
 Set `ACA_DEV_STARTUP_TIMEOUT` or `ACA_DEV_SHUTDOWN_TIMEOUT` (seconds, default 600)
 when necessary. Startup failure or an unexpected service exit stops the rest of
 this run. A project lock prevents two launcher runs from owning the same checkout.
-Linux Bash/util-linux (`setsid`, `flock`), `curl`, and `tail` are required.
+Bash, `curl`, `tail`, and either Linux `util-linux` (`setsid`, `flock`) or `python3` are required.
 
 The shell launcher covers host development; Terraform still requires the separate
 Docker runner bootstrap in this reference. It does not create runner tokens or grant approvals.

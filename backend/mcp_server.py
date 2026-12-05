@@ -659,19 +659,7 @@ def rag_list_documents() -> dict:
         return {"documents": []}
 
     try:
-        collection = knowledge_base.collection
-        result = collection.get(include=["metadatas"])
-        docs: dict = {}
-        for meta in result.get("metadatas") or []:
-            doc_id = meta.get("doc_id", "unknown")
-            if doc_id not in docs:
-                docs[doc_id] = {
-                    "doc_id": doc_id,
-                    "resource_type": meta.get("resource_type", "general"),
-                    "chunk_count": 0,
-                }
-            docs[doc_id]["chunk_count"] += 1
-        return {"documents": list(docs.values())}
+        return {"documents": knowledge_base.list_documents()}
     except Exception as e:
         return {"documents": [], "error": str(e)}
 
@@ -701,15 +689,13 @@ def rag_delete_document(doc_id: str) -> dict:
         return {"deleted": False, "message": "RAG not available"}
 
     try:
-        collection = knowledge_base.collection
-        results = collection.get(where={"doc_id": doc_id}, include=["metadatas"])
-        ids = results.get("ids", [])
-        if not ids:
+        result = knowledge_base.delete_document(doc_id)
+        deleted_chunks = result.get("deleted_chunks", 0)
+        if not deleted_chunks:
             return {"deleted": False, "message": f"No chunks found for '{doc_id}'"}
-        collection.delete(ids=ids)
         return {
             "deleted": True,
-            "message": f"Deleted {len(ids)} chunks for '{doc_id}'",
+            "message": f"Deleted {deleted_chunks} chunks for '{doc_id}'",
         }
     except Exception as e:
         return {"deleted": False, "message": str(e)}

@@ -28,7 +28,9 @@ class FixtureEncoder:
 
 
 def evaluate(cases, retrieve):
-    outcomes, hits, recalls, ranks, negatives, filter_violations = [], [], [], [], [], 0
+    outcomes, hits, recalls, ranks, negatives = [], [], [], [], []
+    filter_violations = 0
+    prompt_isolation_violations = 0
     for case in cases:
         result = retrieve(case['query'], n_results=3, resource_filter=case.get('resource_filter'))
         sources = result['sources']
@@ -36,6 +38,14 @@ def evaluate(cases, retrieve):
         for chunk in result['raw_chunks']:
             if case.get('resource_filter') and chunk['metadata'].get('resource_type') != case['resource_filter']:
                 filter_violations += 1
+        prompt = result.get('augmented_prompt')
+        if result['raw_chunks'] and prompt is not None:
+            if (
+                prompt.count('<retrieved_knowledge>') != 1
+                or prompt.count('</retrieved_knowledge>') != 1
+                or 'untrusted reference data' not in prompt
+            ):
+                prompt_isolation_violations += 1
         if expected:
             hits.append(bool(sources and sources[0] in expected))
             recalls.append(len(set(sources) & expected) / len(expected))
@@ -47,7 +57,9 @@ def evaluate(cases, retrieve):
     mean = lambda values: sum(values) / len(values) if values else None
     return {'queries': len(cases), 'hit_at_1': mean(hits), 'source_recall_at_3': mean(recalls),
             'mean_reciprocal_rank': mean(ranks), 'negative_query_accuracy': mean(negatives),
-            'filter_violations': filter_violations, 'cases': outcomes}
+            'filter_violations': filter_violations,
+            'prompt_isolation_violations': prompt_isolation_violations,
+            'cases': outcomes}
 
 
 def main():
