@@ -208,7 +208,16 @@ async def run_security_analysis_with_summary(
         )
         try:
             progress("Generating findings summary")
-            result["llm_summary"] = await prompt_llm(summary_prompt, model, _resolve_key(model, api_key), model_name=ollama_model_name)
+            summary = await prompt_llm(
+                summary_prompt,
+                model,
+                _resolve_key(model, api_key),
+                model_name=ollama_model_name,
+                raise_on_error=True,
+            )
+            if not isinstance(summary, str) or not summary.strip():
+                raise ValueError("Empty model summary")
+            result["llm_summary"] = summary
         except Exception:
             result["summary_error"] = "Model summary unavailable; confirmed findings are retained."
     return result
@@ -249,7 +258,16 @@ async def get_cost_with_summary(
         )
         try:
             progress('Generating cost summary')
-            report['llm_summary'] = await prompt_llm(summary_prompt, model, _resolve_key(model, api_key), model_name=ollama_model_name)
+            summary = await prompt_llm(
+                summary_prompt,
+                model,
+                _resolve_key(model, api_key),
+                model_name=ollama_model_name,
+                raise_on_error=True,
+            )
+            if not isinstance(summary, str) or not summary.strip():
+                raise ValueError("Empty model summary")
+            report['llm_summary'] = summary
         except Exception:
             report['summary_error'] = 'Model summary unavailable; billing results are retained'
     return report
@@ -288,6 +306,7 @@ async def generate_terraform_from_request(
     api_key: str = "",
     aws_region: str = "",
     expected_account_id: str = "",
+    ollama_model_name: str = DEFAULT_MODEL,
 ) -> dict:
     """Generate Terraform HCL from a plain-English request string."""
     resolved_model = model or ("anthropic" if os.getenv("ANTHROPIC_API_KEY") else "groq")
@@ -301,25 +320,29 @@ async def generate_terraform_from_request(
         existing_infra = ""
     existing_infra = f"TARGET AWS ACCOUNT: {get_connection().account_id}; REGION: {get_connection().region}. Use this region.\n" + existing_infra
 
-    # Augment with knowledge base context if available
+    # Augment with knowledge base context if available (delimited as untrusted reference data)
     if _RAG_AVAILABLE:
         try:
             rag_result = query_knowledge_base(request, n_results=3)
             if rag_result["chunks_used"] > 0:
-                kb_chunks = "\n\n---\n\n".join(
-                    f"[{c['metadata'].get('doc_id', 'unknown')}]\n{c['text']}"
-                    for c in rag_result["raw_chunks"]
-                )
+                from rag.rag_service import format_untrusted_knowledge_block
+
+                wrapped = format_untrusted_knowledge_block(rag_result["raw_chunks"])
                 existing_infra = (
-                    f"KNOWLEDGE BASE CONTEXT (follow these guidelines when generating HCL):\n\n"
-                    f"{kb_chunks}\n\n"
+                    f"{wrapped}\n\n"
                     + (existing_infra if existing_infra else "")
                 ).strip()
         except Exception:
             pass
 
     progress('Generating Terraform configuration')
-    result = await generate_terraform(request, resolved_model, resolved_key, existing_infra)
+    result = await generate_terraform(
+        request,
+        resolved_model,
+        resolved_key,
+        existing_infra,
+        model_name=ollama_model_name,
+    )
 
     naming_note = (
         "Resource names include a random suffix to prevent deployment conflicts."
@@ -495,13 +518,10 @@ async def aws_chat(
         try:
             rag_result = query_knowledge_base(message, n_results=3)
             if rag_result["chunks_used"] > 0:
-                context_parts = [
-                    f"[{c['metadata'].get('doc_id', 'unknown')}]\n{c['text']}"
-                    for c in rag_result["raw_chunks"]
-                ]
+                from rag.rag_service import format_untrusted_knowledge_block
+
                 rag_prefix = (
-                    "Relevant security knowledge base context:\n\n"
-                    + "\n\n---\n\n".join(context_parts)
+                    format_untrusted_knowledge_block(rag_result["raw_chunks"])
                     + "\n\n---\n\nUser question: "
                 )
                 augmented_message = rag_prefix + message
@@ -571,11 +591,25 @@ async def agent_run(
     existing_infra = f"TARGET AWS ACCOUNT: {get_connection().account_id}; REGION: {get_connection().region}.\n" + existing_infra
 
     progress('Generating remediation configuration')
-    terraform_result = await generate_terraform(fix_request, resolved_model, resolved_key, existing_infra)
+    terraform_result = await generate_terraform(
+        fix_request,
+        resolved_model,
+        resolved_key,
+        existing_infra,
+        model_name=ollama_model_name,
+    )
     if terraform_result.get("error"):
-        return {"status": "error", "error": terraform_result["error"]}
+        return {"status": "error", "error": terraform_result["error"], "issue": issue}
 
     hcl = terraform_result.get("hcl", "")
+    if not terraform_result.get("validation", {}).get("valid", False):
+        return {
+            "status": "error",
+            "error": terraform_result.get("validation", {}).get("message") or "Generated Terraform HCL failed policy validation.",
+            "issue": issue,
+            "hcl": hcl,
+            "validation": terraform_result.get("validation"),
+        }
 
     progress('Planning proposed remediation')
     proposal = await asyncio.to_thread(propose_terraform, hcl, fix_request, '', scan_data["scan_id"])
@@ -666,14 +700,32 @@ async def rag_query_tool(
     )
 
     resolved_key = _resolve_key(model, api_key or groq_key)
-    answer = await prompt_llm(result["augmented_prompt"], model=model, api_key=resolved_key)
+    llm_error = None
+    try:
+        answer = await prompt_llm(
+            result["augmented_prompt"],
+            model=model,
+            api_key=resolved_key,
+            raise_on_error=True,
+        )
+        if not isinstance(answer, str) or not answer.strip():
+            raise ValueError("Model returned an empty response.")
+    except Exception as exc:
+        llm_error = str(exc) or "Model response unavailable."
+        answer = (
+            "Model answer unavailable; retrieved knowledge chunks are preserved below. "
+            f"({llm_error})"
+        )
 
-    return {
+    response = {
         "answer": answer,
         "sources": result["sources"],
         "chunks_used": result["chunks_used"],
         "raw_chunks": result["raw_chunks"],
     }
+    if llm_error is not None:
+        response["llm_error"] = llm_error
+    return response
 
 
 @mcp.tool()
@@ -746,10 +798,9 @@ def rag_upload_file(
 
     if filename.lower().endswith(".pdf"):
         try:
-            import PyPDF2
-            pdf_reader = PyPDF2.PdfReader(io.BytesIO(file_bytes))
-            pages = [page.extract_text() or "" for page in pdf_reader.pages]
-            text = "\n\n".join(pages).strip()
+            from rag.rag_service import extract_pdf_text
+
+            text = extract_pdf_text(file_bytes)
         except Exception as e:
             return {"chunks_added": 0, "doc_id": doc_id, "error": f"PDF parse error: {e}"}
     else:

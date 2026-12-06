@@ -9,6 +9,78 @@ from ollama_catalog import DEFAULT_MODEL
 load_dotenv()
 
 
+class LLMProviderError(RuntimeError):
+    """Structured error raised when an LLM provider call fails or returns empty content."""
+
+    def __init__(self, message: str, *, provider: str, reason: str):
+        super().__init__(message)
+        self.provider = provider
+        self.reason = reason
+
+
+def _safe_json(response: httpx.Response, provider: str) -> dict:
+    try:
+        payload = response.json()
+    except Exception as exc:
+        raise LLMProviderError(
+            f"{provider} returned an invalid response ({response.status_code}).",
+            provider=provider,
+            reason="invalid_response",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise LLMProviderError(
+            f"{provider} returned an unexpected response payload.",
+            provider=provider,
+            reason="invalid_response",
+        )
+    return payload
+
+
+def _require_text(value: object, provider: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise LLMProviderError(
+            f"{provider} returned an empty response.",
+            provider=provider,
+            reason="empty_response",
+        )
+    return value
+
+
+def _extract_groq_text(data: dict) -> str:
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise LLMProviderError(
+            "Groq returned an empty response.",
+            provider="groq",
+            reason="empty_response",
+        )
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    return _require_text(content, "Groq")
+
+
+def _extract_anthropic_text(data: dict) -> str:
+    blocks = data.get("content")
+    if not isinstance(blocks, list) or not blocks:
+        raise LLMProviderError(
+            "Anthropic returned an empty response.",
+            provider="anthropic",
+            reason="empty_response",
+        )
+    texts = [
+        block.get("text", "")
+        for block in blocks
+        if isinstance(block, dict) and isinstance(block.get("text"), str) and block.get("text").strip()
+    ]
+    return _require_text("\n".join(texts), "Anthropic")
+
+
+def _extract_ollama_text(data: dict) -> str:
+    message = data.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    return _require_text(content, "Ollama")
+
+
 async def chat_with_groq(
     message: str, scan_data: dict, history: list = None, api_key: str = None
 ) -> str:
@@ -73,14 +145,23 @@ async def chat_with_groq(
                 },
             )
 
-            data = response.json()
-
             if response.status_code != 200:
-                error_message = data.get("error", {}).get("message", str(data))
+                try:
+                    data = response.json()
+                    error_message = data.get("error", {}).get("message", str(data)) if isinstance(data, dict) else str(data)
+                except Exception:
+                    error_message = response.text.strip() or f"HTTP {response.status_code}"
                 return f"Groq API error ({response.status_code}): {error_message}"
 
-            return data["choices"][0]["message"]["content"]
+            data = _safe_json(response, "Groq")
+            return _extract_groq_text(data)
 
+    except httpx.TimeoutException:
+        return "Groq timed out while generating a response. Please try again."
+    except httpx.ConnectError:
+        return "Cannot connect to Groq API. Check network availability and retry."
+    except LLMProviderError as e:
+        return str(e)
     except Exception as e:
         return f"Error contacting Groq: {str(e)}"
 
@@ -225,9 +306,8 @@ async def chat_with_ollama(
             if response.status_code != 200:
                 return f"Ollama API error ({response.status_code}): {response.text}"
 
-            data = response.json()
-
-            return data["message"]["content"]
+            data = _safe_json(response, "Ollama")
+            return _extract_ollama_text(data)
 
     except httpx.ConnectError:
         return (
@@ -236,29 +316,36 @@ async def chat_with_ollama(
             f"(run: ollama pull {model_name})"
         )
 
-    except httpx.ReadTimeout:
+    except httpx.TimeoutException:
         return (
             "Ollama timed out (180s). The model is likely still loading "
             "into memory. Wait 30 seconds and try again."
         )
 
+    except LLMProviderError as e:
+        return str(e)
+
     except Exception as e:
         return f"Ollama error: {type(e).__name__}: {str(e)}"
 
 
-async def prompt_llm(
+async def request_llm_text(
     prompt: str,
     model: str = "groq",
     api_key: str = "",
     model_name: str = DEFAULT_MODEL,
 ) -> str:
-    """One-shot prompt with no system prompt or scan data; intended for summarisation and RAG answer generation."""
+    """One-shot prompt that raises LLMProviderError on timeout, empty output, or unavailable provider."""
     key = api_key.strip() if api_key else None
 
     if model == "anthropic":
-        resolved = key or os.getenv("ANTHROPIC_API_KEY", "")
+        resolved = key or os.getenv("ANTHROPIC_API_KEY", "").strip()
         if not resolved:
-            return "No Anthropic API key available."
+            raise LLMProviderError(
+                "No Anthropic API key available.",
+                provider="anthropic",
+                reason="not_configured",
+            )
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(
@@ -274,12 +361,30 @@ async def prompt_llm(
                         "messages": [{"role": "user", "content": prompt}],
                     },
                 )
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError(
+                "Anthropic request timed out.",
+                provider="anthropic",
+                reason="timeout",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LLMProviderError(
+                f"Error contacting Anthropic: {exc}",
+                provider="anthropic",
+                reason="unavailable",
+            ) from exc
+        if resp.status_code != 200:
+            try:
                 data = resp.json()
-                if resp.status_code != 200:
-                    return f"Anthropic error: {data.get('error', {}).get('message', str(data))}"
-                return data["content"][0]["text"]
-        except Exception as e:
-            return f"Error contacting Anthropic: {str(e)}"
+                detail = data.get("error", {}).get("message", str(data)) if isinstance(data, dict) else str(data)
+            except Exception:
+                detail = resp.text.strip() or f"HTTP {resp.status_code}"
+            raise LLMProviderError(
+                f"Anthropic error ({resp.status_code}): {detail}",
+                provider="anthropic",
+                reason="http_error",
+            )
+        return _extract_anthropic_text(_safe_json(resp, "Anthropic"))
 
     elif model == "ollama":
         base_url = (key or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
@@ -293,18 +398,40 @@ async def prompt_llm(
                         "stream": False,
                     },
                 )
-                if resp.status_code != 200:
-                    return f"Ollama error ({resp.status_code}): {resp.text}"
-                return resp.json()["message"]["content"]
-        except httpx.ConnectError:
-            return "Cannot connect to Ollama. Make sure Ollama is running (run: ollama serve)."
-        except Exception as e:
-            return f"Ollama error: {str(e)}"
+        except httpx.ConnectError as exc:
+            raise LLMProviderError(
+                "Cannot connect to Ollama. Make sure Ollama is running (run: ollama serve).",
+                provider="ollama",
+                reason="unavailable",
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError(
+                "Ollama request timed out.",
+                provider="ollama",
+                reason="timeout",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LLMProviderError(
+                f"Ollama error: {exc}",
+                provider="ollama",
+                reason="unavailable",
+            ) from exc
+        if resp.status_code != 200:
+            raise LLMProviderError(
+                f"Ollama error ({resp.status_code}): {resp.text}",
+                provider="ollama",
+                reason="http_error",
+            )
+        return _extract_ollama_text(_safe_json(resp, "Ollama"))
 
     else:  # groq (default)
-        resolved = key or os.getenv("GROQ_API_KEY", "")
+        resolved = key or os.getenv("GROQ_API_KEY", "").strip()
         if not resolved:
-            return "No Groq API key available."
+            raise LLMProviderError(
+                "No Groq API key available.",
+                provider="groq",
+                reason="not_configured",
+            )
         try:
             async with httpx.AsyncClient(timeout=30.0) as client:
                 resp = await client.post(
@@ -320,12 +447,47 @@ async def prompt_llm(
                         "max_tokens": 1024,
                     },
                 )
+        except httpx.TimeoutException as exc:
+            raise LLMProviderError(
+                "Groq request timed out.",
+                provider="groq",
+                reason="timeout",
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise LLMProviderError(
+                f"Error contacting Groq: {exc}",
+                provider="groq",
+                reason="unavailable",
+            ) from exc
+        if resp.status_code != 200:
+            try:
                 data = resp.json()
-                if resp.status_code != 200:
-                    return f"Groq error: {data.get('error', {}).get('message', str(data))}"
-                return data["choices"][0]["message"]["content"]
-        except Exception as e:
-            return f"Error contacting Groq: {str(e)}"
+                detail = data.get("error", {}).get("message", str(data)) if isinstance(data, dict) else str(data)
+            except Exception:
+                detail = resp.text.strip() or f"HTTP {resp.status_code}"
+            raise LLMProviderError(
+                f"Groq error ({resp.status_code}): {detail}",
+                provider="groq",
+                reason="http_error",
+            )
+        return _extract_groq_text(_safe_json(resp, "Groq"))
+
+
+async def prompt_llm(
+    prompt: str,
+    model: str = "groq",
+    api_key: str = "",
+    model_name: str = DEFAULT_MODEL,
+    *,
+    raise_on_error: bool = False,
+) -> str:
+    """One-shot prompt with no system prompt or scan data; intended for summarisation and RAG answer generation."""
+    try:
+        return await request_llm_text(prompt, model=model, api_key=api_key, model_name=model_name)
+    except LLMProviderError as exc:
+        if raise_on_error:
+            raise
+        return str(exc)
 
 
 async def chat_with_anthropic(
@@ -395,13 +557,22 @@ async def chat_with_anthropic(
                 },
             )
 
-            data = response.json()
-
             if response.status_code != 200:
-                error_message = data.get("error", {}).get("message", str(data))
+                try:
+                    data = response.json()
+                    error_message = data.get("error", {}).get("message", str(data)) if isinstance(data, dict) else str(data)
+                except Exception:
+                    error_message = response.text.strip() or f"HTTP {response.status_code}"
                 return f"Anthropic API error ({response.status_code}): {error_message}"
 
-            return data["content"][0]["text"]
+            data = _safe_json(response, "Anthropic")
+            return _extract_anthropic_text(data)
 
+    except httpx.TimeoutException:
+        return "Anthropic timed out while generating a response. Please try again."
+    except httpx.ConnectError:
+        return "Cannot connect to Anthropic API. Check network availability and retry."
+    except LLMProviderError as e:
+        return str(e)
     except Exception as e:
         return f"Error contacting Anthropic: {str(e)}"

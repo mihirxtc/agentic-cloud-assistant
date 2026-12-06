@@ -4,12 +4,13 @@ pytest
 httpx
 python-dotenv
 fastapi
-fastmcp
+fastmcp>=3.4.10,<4
 boto3
 python-dateutil
 anthropic
 groq
-filelock
+filelock>=4.3.0
 cachetools
-python-multipart
+python-multipart>=0.0.31
+pypdf>=7.0.0
 python-hcl2

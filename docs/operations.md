@@ -1203,14 +1203,14 @@ print(json.dumps(out, indent=2))
 ' > aca-audit-export.json && chmod 600 aca-audit-export.json
 ```
 
-### Dependency security audit (4 December 2026)
+### Dependency security audit (6 December 2026)
 
 | Surface | Tool | Result | Owner / Action |
 | --- | --- | --- | --- |
 | Frontend (`frontend/package-lock.json`) | `npm audit` | **0 vulnerabilities** (15 findings — 1 critical, 11 high, 2 moderate, 1 low — resolved via non-breaking `npm audit fix`; `npm run lint`, `npm test`, `npm run build` pass) | Fixed on branch `p1-1-data-security-ops`. |
 | Isolated runner (`backend/requirements-runner.txt`) | `pip-audit --no-deps --disable-pip` | **0 known vulnerabilities** | Clean. |
-| Backend test lockfile (`backend/requirements-test.txt`) | `pip-audit --no-deps --disable-pip` | 4 packages with upstream fixes: `dnspython 2.9.0` → `2.9.2` (`CVE-2026-128089`), `fastmcp 3.2.4` → `3.4.10`/`4.1.2` (`GHSA-7xgj-8392-5q4r`), `opentelemetry-api 1.45.1` → `1.45.2` (`CVE-2026-126360`), `python-multipart 0.0.9` → `0.0.31` (`PYSEC-2026-1851..3040`) | **Owner: maintainer (`P0.4` / `P1.2` lockfile refresh).** Mitigated in single-operator deployment by mandatory session/CSRF auth on `/rag/documents/upload` and loopback/private network binding. |
-| Backend full runtime (`backend/requirements.txt`) | `pip-audit --no-deps --disable-pip` | Above 4 packages plus 5 ML/RAG packages: `chromadb 1.5.7` (`PYSEC-2026-311`, `3813..3815`, no fix listed yet), `oauthlib 4.0.0` → `4.0.1` (`CVE-2026-49272`), `pypdf2 3.0.1` → `3.9.0` (`PYSEC-2026-1835`), `sentence-transformers 2.7.0` → `5.6.0` (`PYSEC-2026-4164`), `transformers 4.57.6` → `5.10.0` (`PYSEC-2025-217`, `PYSEC-2026-2288..4174`) | **Owner: maintainer (`P0.4` production AI/RAG upgrade).** Requires coordinated PyTorch/Transformers/Chroma re-lock and live embedding/PDF verification before bumping. Mitigated meantime by authenticated single-operator upload only. |
+| Backend test lockfile (`backend/requirements-test.txt`) | `pip-audit --no-deps --disable-pip` | **0 known vulnerabilities** (upgraded `dnspython` → `2.9.2`, `fastmcp` → `3.4.13`, `filelock` → `4.3.3`, `opentelemetry-api` → `1.46.1`, `python-multipart` → `0.0.34`, and added `pypdf` `7.3.0`) | Fixed on branch `p0-4-ai-rag-lockfile-refresh`. |
+| Backend full runtime (`backend/requirements.txt`) | `pip-audit --no-deps --disable-pip` | **5 advisories in 1 package (`chromadb 1.5.9`: `PYSEC-2026-311`, `3813..3815`, no upstream fix listed yet).** All 9 previously flagged fixable packages resolved (`dnspython 2.9.2`, `fastmcp 3.4.13`, `filelock 4.3.3`, `opentelemetry-api 1.46.1`, `python-multipart 0.0.34`, `oauthlib 4.0.1`, `pypdf2` replaced by `pypdf 7.3.0`, `sentence-transformers 6.3.0`, `transformers 5.26.0`, `chromadb 1.5.9`). | **Owner: maintainer.** Mitigated by embedded local `PersistentClient` only (no Chroma HTTP server exposed), authenticated single-operator upload only, and `HF_HUB_OFFLINE=1` runtime embedding mode. |
 
 ---
 

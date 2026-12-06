@@ -4,7 +4,7 @@ aiofile==3.12.3
     # via
     #   -c backend/requirements.txt
     #   py-key-value-aio
-annotated-doc==0.0.5
+annotated-doc==0.0.7
     # via
     #   -c backend/requirements.txt
     #   fastapi
@@ -12,14 +12,15 @@ annotated-types==0.8.0
     # via
     #   -c backend/requirements.txt
     #   pydantic
-anthropic==2.3.0
+anthropic==2.17.0
     # via
     #   -c backend/requirements.txt
     #   -r backend/requirements-test.in
-anyio==4.15.1
+anyio==4.16.0
     # via
     #   -c backend/requirements.txt
     #   anthropic
+    #   fastapi
     #   groq
     #   httpx
     #   httpx2
@@ -35,10 +36,10 @@ attrs==26.1.0
     #   jsonschema
     #   jsonschema-path
     #   referencing
-authlib==1.9.1
+authlib==1.9.11
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 backports-tarfile==1.2.0
     # via
     #   -c backend/requirements.txt
@@ -47,16 +48,16 @@ beartype==0.23.1
     # via
     #   -c backend/requirements.txt
     #   py-key-value-aio
-boto3==1.43.120
+boto3==1.44.19
     # via
     #   -c backend/requirements.txt
     #   -r backend/requirements-test.in
-botocore==1.43.120
+botocore==1.44.19
     # via
     #   -c backend/requirements.txt
     #   boto3
     #   s3transfer
-cachetools==7.2.6
+cachetools==8.0.5
     # via
     #   -c backend/requirements.txt
     #   -r backend/requirements-test.in
@@ -65,35 +66,36 @@ caio==0.12.10
     # via
     #   -c backend/requirements.txt
     #   aiofile
-certifi==2026.10.23
+certifi==2026.11.20
     # via
     #   -c backend/requirements.txt
+    #   fastmcp-slim
     #   httpcore
     #   httpx
 cffi==2.1.1
     # via
     #   -c backend/requirements.txt
     #   cryptography
-click==8.5.0
+click==8.5.1
     # via
     #   -c backend/requirements.txt
     #   uvicorn
-cryptography==50.0.2
+cryptography==51.0.1
     # via
     #   -c backend/requirements.txt
     #   authlib
     #   joserfc
     #   pyjwt
     #   secretstorage
-cyclopts==5.3.2
+cyclopts==5.7.3
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 distro==1.9.0
     # via
     #   -c backend/requirements.txt
     #   groq
-dnspython==2.9.0
+dnspython==2.9.2
     # via
     #   -c backend/requirements.txt
     #   email-validator
@@ -102,30 +104,34 @@ docstring-parser==0.18.0
     #   -c backend/requirements.txt
     #   anthropic
     #   cyclopts
-email-validator==2.3.0
+email-validator==2.4.0
     # via
     #   -c backend/requirements.txt
     #   pydantic
-exceptiongroup==1.3.1
+exceptiongroup==1.3.2
+    # via
+    #   -c backend/requirements.txt
+    #   fastmcp-slim
+fastapi==0.165.2
+    # via
+    #   -c backend/requirements.txt
+    #   -r backend/requirements-test.in
+fastmcp==3.4.13
+    # via
+    #   -c backend/requirements.txt
+    #   -r backend/requirements-test.in
+fastmcp-slim==3.4.13
     # via
     #   -c backend/requirements.txt
     #   fastmcp
-fastapi==0.162.0
-    # via
-    #   -c backend/requirements.txt
-    #   -r backend/requirements-test.in
-fastmcp==3.2.4
-    # via
-    #   -c backend/requirements.txt
-    #   -r backend/requirements-test.in
-filelock==4.2.4
+filelock==4.3.3
     # via
     #   -c backend/requirements.txt
     #   -r backend/requirements-test.in
 griffelib==2.4.1
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 groq==1.7.0
     # via
     #   -c backend/requirements.txt
@@ -140,33 +146,33 @@ httpcore==1.0.9
     # via
     #   -c backend/requirements.txt
     #   httpx
-httpcore2==2.16.0
+httpcore2==2.18.0
     # via
     #   -c backend/requirements.txt
     #   httpx2
-httpx==0.28.1
+httpx==0.29.0
     # via
     #   -c backend/requirements.txt
     #   -r backend/requirements-test.in
-    #   fastmcp
+    #   fastmcp-slim
     #   groq
     #   mcp
 httpx-sse==0.4.3
     # via
     #   -c backend/requirements.txt
     #   mcp
-httpx2==2.16.0
+httpx2==2.18.0
     # via
     #   -c backend/requirements.txt
     #   anthropic
-idna==3.20
+idna==3.21
     # via
     #   -c backend/requirements.txt
     #   anyio
     #   email-validator
     #   httpx
     #   httpx2
-importlib-metadata==10.1.0
+importlib-metadata==10.2.0
     # via
     #   -c backend/requirements.txt
     #   keyring
@@ -189,7 +195,7 @@ jeepney==0.9.0
     #   -c backend/requirements.txt
     #   keyring
     #   secretstorage
-jiter==0.18.0
+jiter==0.19.0
     # via
     #   -c backend/requirements.txt
     #   anthropic
@@ -198,14 +204,15 @@ jmespath==1.1.0
     #   -c backend/requirements.txt
     #   boto3
     #   botocore
-joserfc==1.7.7
+joserfc==1.8.0
     # via
     #   -c backend/requirements.txt
     #   authlib
+    #   fastmcp-slim
 jsonref==1.1.0
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 jsonschema==4.26.0
     # via
     #   -c backend/requirements.txt
@@ -213,7 +220,7 @@ jsonschema==4.26.0
 jsonschema-path==0.5.0
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 jsonschema-specifications==2025.9.1
     # via
     #   -c backend/requirements.txt
@@ -226,14 +233,18 @@ lark==1.3.1
     # via
     #   -c backend/requirements.txt
     #   python-hcl2
-markdown-it-py==4.2.0
+lazy-importer==0.1.0
+    # via
+    #   -c backend/requirements.txt
+    #   importlib-metadata
+markdown-it-py==4.3.0
     # via
     #   -c backend/requirements.txt
     #   rich
 mcp==1.30.0
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 mdurl==0.1.2
     # via
     #   -c backend/requirements.txt
@@ -246,53 +257,54 @@ more-itertools==11.2.1
 openapi-pydantic==0.6.0
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
-opentelemetry-api==1.45.1
+    #   fastmcp-slim
+opentelemetry-api==1.46.1
     # via
     #   -c backend/requirements.txt
     #   anthropic
     #   fastapi
-    #   fastmcp
-packaging==26.3
+    #   fastmcp-slim
+packaging==26.4
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
     #   pytest
 pathable==0.6.0
     # via
     #   -c backend/requirements.txt
     #   jsonschema-path
-platformdirs==4.13.7
+platformdirs==4.14.9
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 pluggy==1.7.0
     # via pytest
 py-key-value-aio==0.4.6
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 pycparser==3.12
     # via
     #   -c backend/requirements.txt
     #   cffi
-pydantic==2.14.1
+pydantic==2.14.4
     # via
     #   -c backend/requirements.txt
     #   anthropic
     #   fastapi
-    #   fastmcp
+    #   fastmcp-slim
     #   groq
     #   mcp
     #   openapi-pydantic
     #   pydantic-settings
-pydantic-core==2.50.1
+pydantic-core==2.50.5
     # via
     #   -c backend/requirements.txt
     #   pydantic
-pydantic-settings==2.16.2
+pydantic-settings==2.16.4
     # via
     #   -c backend/requirements.txt
+    #   fastmcp-slim
     #   mcp
 pygments==2.21.0
     # via
@@ -304,10 +316,14 @@ pyjwt==2.15.1
     # via
     #   -c backend/requirements.txt
     #   mcp
+pypdf==7.3.0
+    # via
+    #   -c backend/requirements.txt
+    #   -r backend/requirements-test.in
 pyperclip==1.11.0
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 pytest==9.2.0
     # via -r backend/requirements-test.in
 python-dateutil==2.9.0.post0
@@ -319,21 +335,22 @@ python-dotenv==1.2.4
     # via
     #   -c backend/requirements.txt
     #   -r backend/requirements-test.in
-    #   fastmcp
+    #   fastmcp-slim
     #   pydantic-settings
-python-hcl2==8.1.4
+python-hcl2==8.2.0
     # via
     #   -c backend/requirements.txt
     #   -r backend/requirements-test.in
-python-multipart==0.0.9
+python-multipart==0.0.34
     # via
     #   -c backend/requirements.txt
     #   -r backend/requirements-test.in
+    #   fastmcp-slim
     #   mcp
-pyyaml==6.0.3
+pyyaml==6.0.4
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
     #   jsonschema-path
 referencing==0.37.0
     # via
@@ -341,7 +358,7 @@ referencing==0.37.0
     #   jsonschema
     #   jsonschema-path
     #   jsonschema-specifications
-regex==2026.9.29
+regex==2026.12.6
     # via
     #   -c backend/requirements.txt
     #   python-hcl2
@@ -349,7 +366,7 @@ rich==15.0.0
     # via
     #   -c backend/requirements.txt
     #   cyclopts
-    #   fastmcp
+    #   fastmcp-slim
     #   rich-rst
 rich-rst==2.2.0
     # via
@@ -377,7 +394,7 @@ sniffio==1.3.1
     #   -c backend/requirements.txt
     #   anthropic
     #   groq
-sse-starlette==3.6.0
+sse-starlette==3.7.1
     # via
     #   -c backend/requirements.txt
     #   mcp
@@ -385,6 +402,7 @@ starlette==1.10.0
     # via
     #   -c backend/requirements.txt
     #   fastapi
+    #   fastmcp-slim
     #   mcp
     #   sse-starlette
 truststore==0.10.5
@@ -399,6 +417,7 @@ typing-extensions==4.16.0
     #   anyio
     #   exceptiongroup
     #   fastapi
+    #   fastmcp-slim
     #   groq
     #   httpx2
     #   mcp
@@ -410,34 +429,34 @@ typing-extensions==4.16.0
     #   referencing
     #   starlette
     #   typing-inspection
-typing-inspection==0.4.4
+typing-inspection==0.4.5
     # via
     #   -c backend/requirements.txt
     #   fastapi
     #   mcp
     #   pydantic
     #   pydantic-settings
-uncalled-for==0.4.1
+uncalled-for==0.6.4
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 urllib3==2.8.0
     # via
     #   -c backend/requirements.txt
     #   botocore
-uvicorn==0.54.0
+uvicorn==0.55.0
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
     #   mcp
 watchfiles==1.3.0
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
-websockets==17.3
+    #   fastmcp-slim
+websockets==17.4
     # via
     #   -c backend/requirements.txt
-    #   fastmcp
+    #   fastmcp-slim
 zipp==4.1.2
     # via
     #   -c backend/requirements.txt
