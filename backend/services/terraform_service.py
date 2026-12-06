@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import re
@@ -5,6 +6,8 @@ import re
 import anthropic
 import httpx
 from groq import Groq
+
+from ollama_catalog import DEFAULT_MODEL
 
 
 # TERRAFORM_TOOL is still used by generate_terraform_with_anthropic to force
@@ -65,10 +68,38 @@ def validate_terraform_syntax(hcl: str) -> dict:
         return {"valid": False, "message": str(error) if isinstance(error, ValueError) else "HCL policy validation failed"}
 
 
+def _parse_fenced_terraform_response(raw: object, provider: str) -> dict:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"{provider} returned an empty response.")
+
+    hcl_match = re.search(r"```(?:hcl|terraform)\s*(.*?)```", raw, re.DOTALL | re.IGNORECASE)
+    hcl = hcl_match.group(1).strip() if hcl_match else ""
+    if not hcl:
+        raise ValueError(f"{provider} response contained no Terraform HCL code block.")
+
+    json_match = re.search(r"```json\s*(\{.*?\})\s*```", raw, re.DOTALL | re.IGNORECASE)
+    meta = {}
+    if json_match:
+        try:
+            parsed = json.loads(json_match.group(1))
+            if isinstance(parsed, dict):
+                meta = parsed
+        except json.JSONDecodeError:
+            meta = {}
+
+    return {
+        "hcl": hcl,
+        "resource_type": meta.get("resource_type", "unknown"),
+        "description": meta.get("description", ""),
+    }
+
+
 async def generate_terraform_with_anthropic(request: str, api_key: str, existing_infra: str = "", validation_error: str = "") -> dict:
     """Call Anthropic with tool_choice='generate_terraform' to guarantee structured output. The model MUST return a tool_use block; plain text is rejected."""
-    key = api_key or os.getenv("ANTHROPIC_API_KEY", "")
-    client = anthropic.Anthropic(api_key=key)
+    key = (api_key or os.getenv("ANTHROPIC_API_KEY", "")).strip()
+    if not key:
+        raise ValueError("Anthropic is not configured. Set ANTHROPIC_API_KEY on the server.")
+    client = anthropic.Anthropic(api_key=key, timeout=30.0)
 
     user_content = f"Generate Terraform HCL for: {request}"
     if existing_infra:
@@ -76,9 +107,9 @@ async def generate_terraform_with_anthropic(request: str, api_key: str, existing
     if validation_error:
         user_content += f"\n\nPREVIOUS ATTEMPT FAILED terraform validate — fix ALL these errors:\n{validation_error}"
 
-    response = client.messages.create(
+    response = await asyncio.to_thread(
+        client.messages.create,
         model="claude-haiku-4-5-20251001",
-        # model="claude-haiku-20240307",
         max_tokens=4096,
         system=SYSTEM_PROMPT,
         tools=[TERRAFORM_TOOL],
@@ -88,9 +119,12 @@ async def generate_terraform_with_anthropic(request: str, api_key: str, existing
         ],
     )
 
-    for block in response.content:
-        if block.type == "tool_use" and block.name == "generate_terraform":
-            return block.input
+    for block in getattr(response, "content", None) or []:
+        if getattr(block, "type", None) == "tool_use" and getattr(block, "name", None) == "generate_terraform":
+            payload = getattr(block, "input", None) or {}
+            if not isinstance(payload, dict) or not str(payload.get("hcl", "")).strip():
+                raise ValueError("Anthropic returned an empty Terraform HCL block.")
+            return payload
 
     raise ValueError(
         "Anthropic response contained no generate_terraform tool_use block."
@@ -99,8 +133,10 @@ async def generate_terraform_with_anthropic(request: str, api_key: str, existing
 
 async def generate_terraform_with_groq(request: str, api_key: str, existing_infra: str = "", validation_error: str = "") -> dict:
     """Call Groq using fenced code blocks in the prompt to extract structured HCL and metadata."""
-    key = api_key or os.getenv("GROQ_API_KEY", "")
-    client = Groq(api_key=key)
+    key = (api_key or os.getenv("GROQ_API_KEY", "")).strip()
+    if not key:
+        raise ValueError("Groq is not configured. Set GROQ_API_KEY on the server.")
+    client = Groq(api_key=key, timeout=30.0)
 
     infra_section = f"\n\nEXISTING_INFRA:\n{existing_infra}" if existing_infra else ""
     if validation_error:
@@ -125,34 +161,28 @@ Reply in this exact format — no other text:
 }}
 ```"""
 
-    response = client.chat.completions.create(
+    response = await asyncio.to_thread(
+        client.chat.completions.create,
         model="llama-3.3-70b-versatile",
         messages=[{"role": "user", "content": prompt}],
         max_tokens=4096,
         temperature=0.1,
     )
 
-    raw = response.choices[0].message.content
-
-    hcl_match = re.search(r"```hcl\s*(.*?)```", raw, re.DOTALL)
-    hcl = hcl_match.group(1).strip() if hcl_match else ""
-
-    json_match = re.search(r"```json\s*(\{.*?\})\s*```", raw, re.DOTALL)
-    if json_match:
-        meta = json.loads(json_match.group(1))
-    else:
-        meta = {"resource_type": "unknown", "description": ""}
-
-    return {
-        "hcl": hcl,
-        "resource_type": meta.get("resource_type", "unknown"),
-        "description": meta.get("description", ""),
-    }
+    choices = getattr(response, "choices", None) or []
+    raw = choices[0].message.content if choices and getattr(choices[0], "message", None) else ""
+    return _parse_fenced_terraform_response(raw, "Groq")
 
 
-async def generate_terraform_with_ollama(request: str, api_key: str, existing_infra: str = "", validation_error: str = "") -> dict:
+async def generate_terraform_with_ollama(
+    request: str,
+    api_key: str,
+    existing_infra: str = "",
+    validation_error: str = "",
+    model_name: str = DEFAULT_MODEL,
+) -> dict:
     """Call a local Ollama instance to generate Terraform HCL. api_key holds the base URL, falling back to localhost."""
-    base_url = (api_key or "http://localhost:11434").rstrip("/")
+    base_url = (api_key or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
 
     infra_section = f"\n\nEXISTING_INFRA:\n{existing_infra}" if existing_infra else ""
     if validation_error:
@@ -179,35 +209,32 @@ Reply in this exact format — no other text:
         response = await client.post(
             f"{base_url}/api/chat",
             json={
-                "model": "gpt-oss:120b-cloud",
+                "model": model_name or DEFAULT_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
                 "options": {"num_predict": 4096},
             },
         )
         response.raise_for_status()
-        raw = response.json()["message"]["content"]
+        payload = response.json()
+        raw = payload.get("message", {}).get("content") if isinstance(payload, dict) else ""
 
-    hcl_match = re.search(r"```hcl\s*(.*?)```", raw, re.DOTALL)
-    hcl = hcl_match.group(1).strip() if hcl_match else ""
-
-    json_match = re.search(r"```json\s*(\{.*?\})\s*```", raw, re.DOTALL)
-    meta = json.loads(json_match.group(1)) if json_match else {}
-
-    return {
-        "hcl": hcl,
-        "resource_type": meta.get("resource_type", "unknown"),
-        "description": meta.get("description", ""),
-    }
+    return _parse_fenced_terraform_response(raw, "Ollama")
 
 
-async def generate_terraform(request: str, model: str, api_key: str, existing_infra: str = "") -> dict:
+async def generate_terraform(
+    request: str,
+    model: str,
+    api_key: str,
+    existing_infra: str = "",
+    model_name: str = DEFAULT_MODEL,
+) -> dict:
     """Route to the correct LLM provider, validate the generated HCL, and return a structured result dict."""
     try:
         if model == "anthropic":
             result = await generate_terraform_with_anthropic(request, api_key, existing_infra)
         elif model == "ollama":
-            result = await generate_terraform_with_ollama(request, api_key, existing_infra)
+            result = await generate_terraform_with_ollama(request, api_key, existing_infra, model_name=model_name)
         else:
             result = await generate_terraform_with_groq(request, api_key, existing_infra)
 
@@ -218,7 +245,7 @@ async def generate_terraform(request: str, model: str, api_key: str, existing_in
             if model == "anthropic":
                 result = await generate_terraform_with_anthropic(request, api_key, existing_infra, validation["message"])
             elif model == "ollama":
-                result = await generate_terraform_with_ollama(request, api_key, existing_infra, validation["message"])
+                result = await generate_terraform_with_ollama(request, api_key, existing_infra, validation["message"], model_name=model_name)
             else:
                 result = await generate_terraform_with_groq(request, api_key, existing_infra, validation["message"])
             validation = validate_terraform_syntax(result["hcl"])

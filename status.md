@@ -1,6 +1,65 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **5 December 2026** (UTC).
+Updated: **6 December 2026** (UTC).
+
+## Backend lockfile CVE refresh, production embedding verification & LLM failure hardening (P0.4) — 6 December 2026
+
+Implemented `P0.4` backend dependency refresh, `PyPDF2` → `pypdf` migration, real
+`all-MiniLM-L6-v2` + `chromadb 1.5.9` verification, and LLM provider failure-mode
+hardening on branch `p0-4-ai-rag-lockfile-refresh` (from `main` `e986096`):
+
+- **Backend lockfile CVE refresh & `pypdf` migration (`backend/requirements.in`, `backend/requirements-test.in`, `backend/requirements.txt`, `backend/requirements-test.txt`, `.github/workflows/checks.yml`, `docs/operations.md`):**
+  Replaced deprecated `pypdf2==3.0.1` with `pypdf==7.3.0` (`extract_pdf_text` in
+  `backend/rag/rag_service.py`, wired into `POST /rag/documents/upload` and
+  `rag_upload_file`) and re-compiled both Python 3.11 lockfiles with `uv pip compile --upgrade`.
+  Upgraded `dnspython` → `2.9.2`, `fastmcp` → `3.4.13`, `filelock` → `4.3.3`,
+  `opentelemetry-api` → `1.46.1`, `python-multipart` → `0.0.34`, `oauthlib` → `4.0.1`,
+  `sentence-transformers` → `6.3.0`, `transformers` → `5.26.0`, and `chromadb` → `1.5.9`
+  (also updated CI `vector-store` job to `chromadb==1.5.9`).
+  `pip-audit --no-deps --disable-pip` now reports **0 known vulnerabilities** on
+  `backend/requirements-test.txt` and `backend/requirements-runner.txt`, and drops
+  `backend/requirements.txt` from 64 advisories across 10 packages to only 5 upstream
+  `chromadb 1.5.9` advisories with no published fix yet (mitigated by local embedded
+  `PersistentClient` and authenticated single-operator uploads).
+- **LLM failure-mode hardening & unified untrusted-knowledge delimiting (`backend/services/llm_service.py`, `backend/services/terraform_service.py`, `backend/rag/rag_service.py`, `backend/mcp_server.py`, `backend/http_app.py`):**
+  Added structured `LLMProviderError` + `request_llm_text(...)` and `raise_on_error`
+  handling across Groq, Anthropic, and Ollama so timeouts, connect errors, non-200
+  non-JSON HTTP errors, and empty/whitespace responses never clobber confirmed security
+  findings, billing reports, or retrieved RAG chunks (`run_security_analysis_with_summary`,
+  `get_cost_with_summary`, and `rag_query_tool` preserve deterministic summaries/data
+  and surface `summary_error`/`llm_error`). Hardened `terraform_service.py` with
+  non-empty credential checks, explicit provider timeouts, empty/malformed HCL rejection,
+  `ollama_model_name` forwarding, and explicit policy-failure gating in `agent_run`
+  before `propose_terraform`. Unified `format_untrusted_knowledge_block(...)` across
+  `rag_query_tool`, `aws_chat`, and `generate_terraform_from_request` so uploaded
+  documents are always delimited and tag-escaped as untrusted reference data.
+- **Production AI/RAG test suite & real `all-MiniLM-L6-v2` verification (`backend/tests/test_ai_rag_p04.py`, `backend/pytest.ini`):**
+  Added 10 tests covering `pypdf` multipart/base64 upload/replacement and corrupt PDF
+  rejection, untrusted-knowledge delimiting in `aws_chat` and Terraform generation,
+  timeout/empty/unavailable/502 error handling across all 3 LLM providers, policy-bypass
+  blocking in `agent_run`, and a full-stack test exercising real `all-MiniLM-L6-v2` +
+  `chromadb.PersistentClient` + `pypdf` PDF replacement + cold-restart persistence.
+- **Verification (6 December 2026):**
+  - `uv pip check` passed in both `/tmp/aca-p04-test-venv` (`requirements-test.txt` +
+    `chromadb 1.5.9`) and `/tmp/aca-p04-full-venv` (locked `requirements.txt` with
+    CPU PyTorch `2.15.0+cpu`, `sentence-transformers 6.3.0`, `transformers 5.26.0`,
+    `chromadb 1.5.9`, `pypdf 7.3.0`).
+  - Real `all-MiniLM-L6-v2` 22-case RAG evaluation (`HF_HUB_OFFLINE=1` with cached
+    weights): `hit_at_1: 1.0`, `source_recall_at_3: 1.0`, `mean_reciprocal_rank: 1.0`,
+    `negative_query_accuracy: 0.8`, `filter_violations: 0`, `prompt_isolation_violations: 0`.
+  - Full backend `pytest` in `/tmp/aca-p04-full-venv` (`HF_HUB_OFFLINE=1`): **417 passed,
+    0 skipped** (including real ChromaDB, cold-restore journal recovery, and real
+    `all-MiniLM-L6-v2` embedding + `pypdf` tests).
+  - `compileall`, `bash -n`, script `unittest` (**14/14**), and frontend `npm run lint`,
+    `npm test` (**37/37**), and `npm run build` (**0 warnings**, `59.13 kB` main chunk)
+    all passed.
+- **Remaining release gates:**
+  - Live LLM provider round-trip check under `P0.4` (one configured `GROQ_API_KEY`,
+    `ANTHROPIC_API_KEY`, or running local `ollama serve` model for real security summary
+    + Terraform HCL generation — not executed here because no provider API key is
+    configured in local `backend/.env` and `ollama serve` is stopped).
+  - Live sandbox AWS acceptance (`P0.3`, specification in `docs/sandbox-acceptance.md`).
+  - Clean-host release rehearsal + release tag (`P1.4`).
 
 ## Workflow evidence report export (P1.3) — 5 December 2026
 

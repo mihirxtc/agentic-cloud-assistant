@@ -258,10 +258,11 @@ def create_app():
         try:
             content = await file.read()
             if file.filename and file.filename.lower().endswith(".pdf"):
-                import io
-                import PyPDF2
-                pdf_reader = PyPDF2.PdfReader(io.BytesIO(content))
-                text = "\n\n".join(p.extract_text() or "" for p in pdf_reader.pages).strip()
+                from rag.rag_service import extract_pdf_text
+                try:
+                    text = extract_pdf_text(content)
+                except Exception as pdf_error:
+                    raise HTTPException(status_code=422, detail=f"Invalid PDF file: {pdf_error}") from None
             else:
                 text = content.decode("utf-8", errors="ignore").strip()
             if not text:

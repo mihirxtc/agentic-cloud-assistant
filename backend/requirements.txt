@@ -12,17 +12,18 @@ aiohttp-retry==2.9.1
     # via kubernetes
 aiosignal==1.4.0
     # via aiohttp
-annotated-doc==0.0.5
+annotated-doc==0.0.7
     # via
     #   fastapi
     #   typer
 annotated-types==0.8.0
     # via pydantic
-anthropic==2.3.0
+anthropic==2.17.0
     # via -r backend/requirements.in
-anyio==4.15.1
+anyio==4.16.0
     # via
     #   anthropic
+    #   fastapi
     #   groq
     #   httpx
     #   httpx2
@@ -38,82 +39,86 @@ attrs==26.1.0
     #   jsonschema
     #   jsonschema-path
     #   referencing
-authlib==1.9.1
-    # via fastmcp
+authlib==1.9.11
+    # via fastmcp-slim
 backports-tarfile==1.2.0
     # via jaraco-context
-bcrypt==5.0.0
+bcrypt==5.1.0
     # via chromadb
 beartype==0.23.1
     # via py-key-value-aio
-boto3==1.43.120
+boto3==1.44.19
     # via -r backend/requirements.in
-botocore==1.43.120
+botocore==1.44.19
     # via
     #   boto3
     #   s3transfer
 build==1.6.1
     # via chromadb
-cachetools==7.2.6
+cachetools==8.0.5
     # via
     #   -r backend/requirements.in
     #   py-key-value-aio
 caio==0.12.10
     # via aiofile
-certifi==2026.10.23
+certifi==2026.11.20
     # via
+    #   fastmcp-slim
     #   httpcore
     #   httpx
     #   kubernetes
     #   requests
 cffi==2.1.1
     # via cryptography
-charset-normalizer==3.5.2
+charset-normalizer==3.5.3
     # via requests
-chromadb==1.5.7
+chromadb==1.5.9
     # via -r backend/requirements.in
-click==8.5.0
-    # via uvicorn
-cloudpickle==3.1.2
+click==8.5.1
+    # via
+    #   huggingface-hub
+    #   uvicorn
+cloudpickle==3.1.3
     # via joblib
-cryptography==50.0.2
+cryptography==51.0.1
     # via
     #   authlib
     #   joserfc
     #   pyjwt
     #   secretstorage
-cuda-bindings==13.4.4
+cuda-bindings==13.5.0
     # via torch
-cuda-pathfinder==1.8.4
+cuda-pathfinder==1.9.1
     # via cuda-bindings
 cuda-toolkit==13.2.2
     # via torch
-cyclopts==5.3.2
-    # via fastmcp
+cyclopts==5.7.3
+    # via fastmcp-slim
 distro==1.9.0
     # via groq
-dnspython==2.9.0
+dnspython==2.9.2
     # via email-validator
 docstring-parser==0.18.0
     # via
     #   anthropic
     #   cyclopts
-durationpy==0.11
+durationpy==0.12
     # via kubernetes
-email-validator==2.3.0
+email-validator==2.4.0
     # via pydantic
-exceptiongroup==1.3.1
+exceptiongroup==1.3.2
+    # via fastmcp-slim
+fastapi==0.165.2
+    # via -r backend/requirements.in
+fastmcp==3.4.13
+    # via -r backend/requirements.in
+fastmcp-slim==3.4.13
     # via fastmcp
-fastapi==0.162.0
-    # via -r backend/requirements.in
-fastmcp==3.2.4
-    # via -r backend/requirements.in
-filelock==4.2.4
+filelock==4.3.3
     # via
     #   -r backend/requirements.in
     #   huggingface-hub
     #   torch
-    #   transformers
 flatbuffers==25.12.19
     # via onnxruntime
 frozenlist==1.8.0
@@ -127,10 +132,10 @@ fsspec==2026.9.0
 googleapis-common-protos==1.76.0
     # via opentelemetry-exporter-otlp-proto-grpc
 griffelib==2.4.1
-    # via fastmcp
+    # via fastmcp-slim
 groq==1.7.0
     # via -r backend/requirements.in
-grpcio==1.85.0
+grpcio==1.86.0
     # via
     #   chromadb
     #   opentelemetry-exporter-otlp-proto-grpc
@@ -139,31 +144,34 @@ h11==0.16.0
     #   httpcore
     #   httpcore2
     #   uvicorn
-hf-xet==1.7.1
+hf-xet==1.8.0
     # via huggingface-hub
 httpcore==1.0.9
     # via httpx
-httpcore2==2.16.0
+httpcore2==2.18.0
     # via httpx2
 httptools==0.9.0
     # via uvicorn
-httpx==0.28.1
+httpx==0.29.0
     # via
     #   -r backend/requirements.in
     #   chromadb
-    #   fastmcp
+    #   fastmcp-slim
     #   groq
     #   mcp
 httpx-sse==0.4.3
     # via mcp
-httpx2==2.16.0
-    # via anthropic
-huggingface-hub==0.36.2
+httpx2==2.18.0
     # via
+    #   anthropic
+    #   huggingface-hub
+huggingface-hub==2.6.0
+    # via
+    #   kernels
     #   sentence-transformers
     #   tokenizers
     #   transformers
-idna==3.20
+idna==3.21
     # via
     #   anyio
     #   email-validator
@@ -171,7 +179,7 @@ idna==3.20
     #   httpx2
     #   requests
     #   yarl
-importlib-metadata==10.1.0
+importlib-metadata==10.2.0
     # via keyring
 importlib-resources==7.1.0
     # via chromadb
@@ -187,7 +195,7 @@ jeepney==0.9.0
     #   secretstorage
 jinja2==3.1.6
     # via torch
-jiter==0.18.0
+jiter==0.19.0
     # via anthropic
 jmespath==1.1.0
     # via
@@ -195,33 +203,39 @@ jmespath==1.1.0
     #   botocore
 joblib==1.6.0
     # via scikit-learn
-joserfc==1.7.7
-    # via authlib
+joserfc==1.8.0
+    # via
+    #   authlib
+    #   fastmcp-slim
 jsonref==1.1.0
-    # via fastmcp
+    # via fastmcp-slim
 jsonschema==4.26.0
     # via
     #   chromadb
     #   mcp
 jsonschema-path==0.5.0
-    # via fastmcp
+    # via fastmcp-slim
 jsonschema-specifications==2025.9.1
     # via jsonschema
+kernels==0.19.1
+    # via transformers
 keyring==25.7.0
     # via py-key-value-aio
-kubernetes==37.0.1
+kubernetes==37.0.3
     # via chromadb
 lark==1.3.1
     # via python-hcl2
-markdown-it-py==4.2.0
+lazy-importer==0.1.0
+    # via importlib-metadata
+markdown-it-py==4.3.0
     # via rich
 markupsafe==3.0.4
     # via jinja2
 mcp==1.30.0
-    # via fastmcp
+    # via fastmcp-slim
 mdurl==0.1.2
     # via markdown-it-py
-mmh3==5.3.1
+mmh3==5.3.2
     # via chromadb
 more-itertools==11.2.1
     # via
@@ -233,7 +247,7 @@ multidict==7.2.1
     # via
     #   aiohttp
     #   yarl
-narwhals==2.28.0
+narwhals==2.30.0
     # via scikit-learn
 networkx==3.6.1
     # via torch
@@ -250,7 +264,7 @@ nvidia-cublas==13.4.1.3
     #   cuda-toolkit
     #   nvidia-cudnn-cu13
     #   nvidia-cusolver
-nvidia-cuda-cccl==13.3.4.3.1
+nvidia-cuda-cccl==13.3.5.0.6
     # via nvidia-nvshmem-cu13
 nvidia-cuda-cupti==13.2.86
     # via cuda-toolkit
@@ -276,7 +290,7 @@ nvidia-cusparselt-cu13==0.8.1
     # via torch
 nvidia-nccl-cu13==2.30.7
     # via torch
-nvidia-nvjitlink==13.4.92
+nvidia-nvjitlink==13.5.37
     # via
     #   cuda-toolkit
     #   nvidia-cufft
@@ -286,55 +300,56 @@ nvidia-nvshmem-cu13==3.7.2
     # via torch
 nvidia-nvtx==13.2.86
     # via cuda-toolkit
-oauthlib==4.0.0
-    # via requests-oauthlib
-onnxruntime==1.31.1
+oauthlib==4.0.1
+    # via
+    #   kubernetes
+    #   requests-oauthlib
+onnxruntime==1.32.0
     # via chromadb
 openapi-pydantic==0.6.0
-    # via fastmcp
-opentelemetry-api==1.45.1
+    # via fastmcp-slim
+opentelemetry-api==1.46.1
     # via
     #   anthropic
     #   chromadb
     #   fastapi
-    #   fastmcp
+    #   fastmcp-slim
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
-opentelemetry-exporter-otlp-common==0.66b1
+opentelemetry-exporter-otlp-common==0.67b1
     # via opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-exporter-otlp-proto-common==1.45.1
+opentelemetry-exporter-otlp-proto-common==1.46.1
     # via opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-exporter-otlp-proto-grpc==1.45.1
+opentelemetry-exporter-otlp-proto-grpc==1.46.1
     # via chromadb
-opentelemetry-proto==1.45.1
+opentelemetry-proto==1.46.1
     # via
     #   opentelemetry-exporter-otlp-proto-common
     #   opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-sdk==1.45.1
+opentelemetry-sdk==1.46.1
     # via
     #   chromadb
     #   opentelemetry-exporter-otlp-common
     #   opentelemetry-exporter-otlp-proto-grpc
-opentelemetry-semantic-conventions==0.66b1
+opentelemetry-semantic-conventions==0.67b1
     # via opentelemetry-sdk
 orjson==3.13.0
     # via chromadb
 overrides==7.7.0
     # via chromadb
-packaging==26.3
+packaging==26.4
     # via
     #   build
-    #   fastmcp
+    #   fastmcp-slim
     #   huggingface-hub
+    #   kernels
     #   onnxruntime
     #   transformers
 pathable==0.6.0
     # via jsonschema-path
-pillow==13.0.0
-    # via sentence-transformers
-platformdirs==4.13.7
-    # via fastmcp
+platformdirs==4.14.9
+    # via fastmcp-slim
 propcache==0.5.4
     # via
     #   aiohttp
@@ -345,27 +360,29 @@ protobuf==7.36.2
     #   onnxruntime
     #   opentelemetry-proto
 py-key-value-aio==0.4.6
-    # via fastmcp
-pybase64==1.5.1
+    # via fastmcp-slim
+pybase64==1.5.2
     # via chromadb
 pycparser==3.12
     # via cffi
-pydantic==2.14.1
+pydantic==2.14.4
     # via
     #   anthropic
     #   chromadb
     #   fastapi
-    #   fastmcp
+    #   fastmcp-slim
     #   groq
     #   kubernetes
     #   mcp
     #   openapi-pydantic
     #   pydantic-settings
-pydantic-core==2.50.1
+    #   typer
+pydantic-core==2.50.5
     # via pydantic
-pydantic-settings==2.16.2
+pydantic-settings==2.16.4
     # via
     #   chromadb
+    #   fastmcp-slim
     #   mcp
 pygments==2.21.0
     # via
@@ -373,10 +390,10 @@ pygments==2.21.0
     #   rich-rst
 pyjwt==2.15.1
     # via mcp
-pypdf2==3.0.1
+pypdf==7.3.0
     # via -r backend/requirements.in
 pyperclip==1.11.0
-    # via fastmcp
+    # via fastmcp-slim
 pypika==0.51.1
     # via chromadb
 pyproject-hooks==1.3.3
@@ -389,22 +406,24 @@ python-dateutil==2.9.0.post0
 python-dotenv==1.2.4
     # via
     #   -r backend/requirements.in
-    #   fastmcp
+    #   fastmcp-slim
     #   pydantic-settings
     #   uvicorn
-python-hcl2==8.1.4
+python-hcl2==8.2.0
     # via -r backend/requirements.in
-python-multipart==0.0.9
+python-multipart==0.0.34
     # via
     #   -r backend/requirements.in
+    #   fastmcp-slim
     #   mcp
-pyyaml==6.0.3
+pyyaml==6.0.4
     # via
     #   -r backend/requirements.in
     #   chromadb
-    #   fastmcp
+    #   fastmcp-slim
     #   huggingface-hub
     #   jsonschema-path
+    #   kernels
     #   kubernetes
     #   transformers
     #   uvicorn
@@ -413,23 +432,21 @@ referencing==0.37.0
     #   jsonschema
     #   jsonschema-path
     #   jsonschema-specifications
-regex==2026.9.29
+regex==2026.12.6
     # via
     #   python-hcl2
     #   transformers
 requests==2.34.2
     # via
-    #   huggingface-hub
     #   kubernetes
     #   requests-oauthlib
-    #   transformers
 requests-oauthlib==2.0.0
     # via kubernetes
 rich==15.0.0
     # via
     #   chromadb
     #   cyclopts
-    #   fastmcp
+    #   fastmcp-slim
     #   rich-rst
     #   typer
 rich-rst==2.2.0
@@ -450,7 +467,7 @@ scipy==1.17.1
     #   sentence-transformers
 secretstorage==3.5.0
     # via keyring
-sentence-transformers==2.7.0
+sentence-transformers==6.3.0
     # via -r backend/requirements.in
 setuptools==84.2.1
     # via torch
@@ -462,23 +479,27 @@ sniffio==1.3.1
     # via
     #   anthropic
     #   groq
-sse-starlette==3.6.0
+sse-starlette==3.7.1
     # via mcp
 starlette==1.10.0
     # via
     #   fastapi
+    #   fastmcp-slim
     #   mcp
     #   sse-starlette
 sympy==1.14.0
     # via torch
 tenacity==9.2.1
     # via chromadb
-threadpoolctl==3.7.0
+threadpoolctl==3.8.0
     # via scikit-learn
-tokenizers==0.22.2
+tokenizers==0.23.3
     # via
     #   chromadb
+    #   sentence-transformers
     #   transformers
+tomlkit==0.15.3
+    # via kernels
 torch==2.15.0
     # via sentence-transformers
 tqdm==4.70.1
@@ -487,7 +508,7 @@ tqdm==4.70.1
     #   huggingface-hub
     #   sentence-transformers
     #   transformers
-transformers==4.57.6
+transformers==5.26.0
     # via sentence-transformers
 triton==3.9.0
     # via torch
@@ -495,8 +516,10 @@ truststore==0.10.5
     # via
     #   httpcore2
     #   httpx2
-typer==0.27.3
-    # via chromadb
+typer==0.29.3
+    # via
+    #   chromadb
+    #   transformers
 typing-extensions==4.16.0
     # via
     #   aiohttp
@@ -506,6 +529,7 @@ typing-extensions==4.16.0
     #   chromadb
     #   exceptiongroup
     #   fastapi
+    #   fastmcp-slim
     #   groq
     #   grpcio
     #   httpx2
@@ -521,39 +545,40 @@ typing-extensions==4.16.0
     #   pydantic-core
     #   pydantic-settings
     #   referencing
+    #   sentence-transformers
     #   starlette
     #   torch
     #   typing-inspection
-typing-inspection==0.4.4
+typing-inspection==0.4.5
     # via
     #   fastapi
     #   mcp
     #   pydantic
     #   pydantic-settings
-uncalled-for==0.4.1
-    # via fastmcp
+uncalled-for==0.6.4
+    # via fastmcp-slim
 urllib3==2.8.0
     # via
     #   botocore
     #   kubernetes
     #   requests
-uvicorn==0.54.0
+uvicorn==0.55.0
     # via
     #   -r backend/requirements.in
     #   chromadb
-    #   fastmcp
+    #   fastmcp-slim
     #   mcp
 uvloop==0.23.0
     # via uvicorn
 watchfiles==1.3.0
     # via
-    #   fastmcp
+    #   fastmcp-slim
     #   uvicorn
 websocket-client==1.9.2
     # via kubernetes
-websockets==17.3
+websockets==17.4
     # via
-    #   fastmcp
+    #   fastmcp-slim
     #   uvicorn
 yarl==1.25.1
     # via aiohttp
