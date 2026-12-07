@@ -1,6 +1,58 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **6 December 2026** (UTC).
+Updated: **7 December 2026** (UTC).
+
+## Live P0.4 AI/RAG acceptance & P1.4 release-rehearsal tooling — 7 December 2026
+
+Completed the live `P0.4` acceptance gate end-to-end against local Ollama (`qwen3.5:4b`),
+real `all-MiniLM-L6-v2` embeddings, real `chromadb 1.5.9`, and real `pypdf 7.3.0`, and
+prepared `P1.4` clean-host release rehearsal documentation on branch
+`p0-4-live-verification-and-p1-4-prep` (from `main` `5341f81`):
+
+- **Live-testing fixes surfaced by real Ollama `qwen3.5:4b` runs (`backend/services/llm_service.py`, `backend/services/terraform_service.py`):**
+  - Added `_post_ollama_chat(...)` sending `"think": False` by default (override via
+    `ACA_OLLAMA_THINK=true`) with automatic single-retry fallback when a non-thinking
+    model returns HTTP 400 `"does not support thinking"`, resolving >180s CPU timeouts
+    on local reasoning models (`qwen3.5:4b` response time dropped to ~1.3s for short prompts).
+  - Aligned Terraform `SYSTEM_PROMPT` with `backend/runner/policy.py` (underscore-only
+    resource labels `[A-Za-z_][A-Za-z0-9_]*`, `random_id` `byte_length = 4`, `region`
+    in `provider "aws"`, explicit S3 companion resource blocks) and set Ollama Terraform
+    generation temperature to `0.1`.
+  - Hardened `validate_terraform_syntax(...)` and `generate_terraform(...)` so
+    blockless/comment-only refusal HCL (`# Unsupported...`) and explicit
+    `resource_type: "unsupported"` outputs fail static validation (`valid: False`)
+    instead of appearing policy-valid.
+- **Repeatable live P0.4 harness & P1.4 release checklist (`scripts/verify_p04_live.py`, `docs/release-checklist.md`, `backend/tests/test_ai_rag_p04.py`):**
+  - Added `scripts/verify_p04_live.py --provider ollama|groq|anthropic [--model NAME]`
+    exercising real `pypdf` upload/replacement + cold-restart persistence, grounded RAG
+    answer with `doc_id` citation, security findings summary, policy-valid S3 Terraform
+    generation, adversarial IAM/`local-exec` blocking, and unreachable-provider
+    `LLMProviderError` handling (zero AWS calls).
+  - Added `docs/release-checklist.md` with exact pinned v1.0.0 candidate versions,
+    step-by-step clean-host `P1.4` rehearsal commands, and the v1.0.0 release-notes
+    template (supported resources, explicit gaps, persistent volume/backup needs).
+  - Added regression unit tests in `backend/tests/test_ai_rag_p04.py` for Ollama
+    `think: false` fallback and blockless comment-only HCL rejection.
+- **Live & Docker verification (7 December 2026):**
+  - **Live P0.4 (`scripts/verify_p04_live.py --provider ollama --model qwen3.5:4b` with `HF_HUB_OFFLINE=1`):**
+    **PASSED** all 5 checks — `pdf_replacement_and_restart: true` (`sources_after_restart: ["acme-live-policy", "aws-iam-security"]`),
+    `live_rag_answer: true` (`cites_doc_id: true`, 751 chars), `live_security_summary: true`
+    (316 chars), `live_terraform_generation: true` (`aws_s3_bucket`, 1235 bytes HCL passing
+    `runner.policy.validate_source`; adversarial IAM + `local-exec` blocked), and
+    `unreachable_provider_error: true` (`reason: "unavailable"`).
+  - **Docker Engine 29.10.1 checks:**
+    `docker compose -f docker-compose.yml config -q` and
+    `ACA_DOMAIN=aca.example.test docker compose -f docker-compose.yml -f docker-compose.https.example.yml config -q`
+    passed; `python -m runner.smoke --image sha256:ab19206e50d88b8861258f926343792db63348cd153a56d78a98703792e44bdd`
+    passed with zero AWS credentials; disposable production `frontend` Docker image
+    (`node:22-alpine` → `nginx:alpine`) built cleanly in 39.4s and was removed.
+  - **Full automated suites:** Backend `pytest` (**418 passed, 0 skipped** with real
+    ChromaDB `1.5.9`, real `all-MiniLM-L6-v2`, and `pypdf 7.3.0`), `compileall`,
+    `bash -n`, `scripts/tests` (**14/14**), and frontend `npm run lint` / `npm test`
+    (**37/37**) / `npm run build` (**0 warnings**, `59.13 kB` main chunk) all passed.
+- **Remaining v1 release gates:**
+  - Live sandbox AWS acceptance (`P0.3`, specification in `docs/sandbox-acceptance.md` — awaits operator disposable sandbox AWS account).
+  - Clean-host release rehearsal & v1.0.0 tag (`P1.4`, procedure in `docs/release-checklist.md`).
 
 ## Backend lockfile CVE refresh, production embedding verification & LLM failure hardening (P0.4) — 6 December 2026
 

@@ -42,9 +42,15 @@ versioning and AES256 encryption companions; VPCs, private subnets, security gro
 random_id and tls_private_key.ssh (RSA 4096). Provider versions are pinned by the runner:
 aws=5.100.0 random=3.7.2 tls=4.1.0; Terraform=1.17.1. No local provider, provisioners, data sources,
 modules, imports, IAM, RDS, user_data, external programs or file-reading functions.
-Use a random suffix for unique names. Do not set ACAWorkspace tags: the runner owns those.
-S3 force_destroy=false; all four public-access flags=true; versioning=Enabled; encryption=AES256.
-Every bucket must have all three companion resources referencing that bucket directly.
+Use resource "random_id" "suffix" { byte_length = 4 } (only byte_length, never length or lower) and reference ${random_id.suffix.hex} for unique names. Do not set ACAWorkspace tags: the runner owns those.
+Resource labels MUST match [A-Za-z_][A-Za-z0-9_]* (underscores only, NEVER hyphens in resource names). Set AWS region only in provider "aws" { region = "..." }, never inside aws_s3_bucket.
+S3: aws_s3_bucket allows only bucket, force_destroy = false, and optional tags; all four public-access flags=true; versioning=Enabled; encryption=AES256.
+Every bucket must have all three companion resources referencing that bucket directly:
+aws_s3_bucket_public_access_block (block_public_acls=true, block_public_policy=true, ignore_public_acls=true, restrict_public_buckets=true),
+aws_s3_bucket_versioning (versioning_configuration { status = "Enabled" }), and
+aws_s3_bucket_server_side_encryption_configuration (rule { apply_server_side_encryption_by_default { sse_algorithm = "AES256" } }).
+Do not use aws_s3_bucket_acl or deprecated inline versioning/encryption blocks. Use valid HCL identifiers (no spaces around dots).
+Include terraform { required_version = "= 1.17.1" required_providers { aws = { source = "hashicorp/aws" version = "= 5.100.0" } random = { source = "hashicorp/random" version = "= 3.7.2" } } }.
 EC2: only server-approved literal AMI IDs (ask for configuration if none supplied), instance types
  t3/t4g nano/micro/small, associate_public_ip_address=false, metadata_options.http_tokens=required,
 root_block_device.encrypted=true and volume_size between 8 and 30 GiB. Subnets must set
@@ -62,7 +68,9 @@ def validate_terraform_syntax(hcl: str) -> dict:
     """Parse and check static policy only; provider/plan checks run in isolated jobs."""
     from runner.policy import validate_source
     try:
-        validate_source(hcl, None)
+        parsed = validate_source(hcl, None)
+        if not parsed:
+            return {"valid": False, "message": "Terraform configuration contains no HCL blocks."}
         return {"valid": True, "message": "Static HCL/policy checks passed; isolated planning is still required."}
     except Exception as error:
         return {"valid": False, "message": str(error) if isinstance(error, ValueError) else "HCL policy validation failed"}
@@ -205,14 +213,17 @@ Reply in this exact format — no other text:
 }}
 ```"""
 
+    from services.llm_service import _post_ollama_chat
+
     async with httpx.AsyncClient(timeout=180.0) as client:
-        response = await client.post(
-            f"{base_url}/api/chat",
-            json={
+        response = await _post_ollama_chat(
+            client,
+            base_url,
+            {
                 "model": model_name or DEFAULT_MODEL,
                 "messages": [{"role": "user", "content": prompt}],
                 "stream": False,
-                "options": {"num_predict": 4096},
+                "options": {"temperature": 0.1, "num_predict": 2048},
             },
         )
         response.raise_for_status()
@@ -239,9 +250,10 @@ async def generate_terraform(
             result = await generate_terraform_with_groq(request, api_key, existing_infra)
 
         validation = validate_terraform_syntax(result["hcl"])
+        is_explicit_refusal = str(result.get("resource_type", "")).strip().lower() == "unsupported"
 
-        # Auto-retry once if validation fails — feed the errors back to the LLM so it can fix them.
-        if not validation["valid"] and result.get("hcl"):
+        # Auto-retry once if validation fails (unless the model explicitly refused an unsupported request).
+        if not validation["valid"] and result.get("hcl") and not is_explicit_refusal:
             if model == "anthropic":
                 result = await generate_terraform_with_anthropic(request, api_key, existing_infra, validation["message"])
             elif model == "ollama":
@@ -249,6 +261,10 @@ async def generate_terraform(
             else:
                 result = await generate_terraform_with_groq(request, api_key, existing_infra, validation["message"])
             validation = validate_terraform_syntax(result["hcl"])
+            is_explicit_refusal = str(result.get("resource_type", "")).strip().lower() == "unsupported"
+
+        if is_explicit_refusal and validation["valid"]:
+            validation = {"valid": False, "message": "Request is unsupported under Terraform runner policy."}
 
         result["validation"] = validation
         result["error"] = None
