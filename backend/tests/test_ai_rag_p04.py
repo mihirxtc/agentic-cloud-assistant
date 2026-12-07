@@ -625,3 +625,13 @@ def test_ollama_think_disable_default_and_non_thinking_fallback(monkeypatch):
     assert resp2.status_code == 200
     assert len(calls) == 1
     assert "think" not in calls[0][1]
+
+
+def test_groq_model_default_and_env_override(monkeypatch):
+    from services.llm_service import DEFAULT_GROQ_MODEL, get_groq_model
+
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    assert get_groq_model() == DEFAULT_GROQ_MODEL == "openai/gpt-oss-120b"
+
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    assert get_groq_model() == "openai/gpt-oss-20b"

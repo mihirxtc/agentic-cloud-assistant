@@ -8,6 +8,13 @@ from ollama_catalog import DEFAULT_MODEL
 
 load_dotenv()
 
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+
+
+def get_groq_model() -> str:
+    """Return configured Groq chat model (overridable via GROQ_MODEL env var)."""
+    return os.getenv("GROQ_MODEL", "").strip() or DEFAULT_GROQ_MODEL
+
 
 class LLMProviderError(RuntimeError):
     """Structured error raised when an LLM provider call fails or returns empty content."""
@@ -160,7 +167,7 @@ async def chat_with_groq(
                     "Content-Type": "application/json",
                 },
                 json={
-                    "model": "llama-3.3-70b-versatile",
+                    "model": get_groq_model(),
                     "messages": messages,
                     "temperature": 0.3,
                     "max_tokens": 1024,
@@ -465,7 +472,7 @@ async def request_llm_text(
                         "Content-Type": "application/json",
                     },
                     json={
-                        "model": "llama-3.3-70b-versatile",
+                        "model": get_groq_model(),
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.3,
                         "max_tokens": 1024,

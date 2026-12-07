@@ -169,9 +169,11 @@ Reply in this exact format — no other text:
 }}
 ```"""
 
+    from services.llm_service import get_groq_model
+
     response = await asyncio.to_thread(
         client.chat.completions.create,
-        model="llama-3.3-70b-versatile",
+        model=get_groq_model(),
         messages=[{"role": "user", "content": prompt}],
         max_tokens=4096,
         temperature=0.1,
