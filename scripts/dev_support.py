@@ -100,6 +100,7 @@ def check(api_port, web_port):
     try:
         for name, port in (('API', api_port), ('frontend', web_port)):
             probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probes.append(probe)
             try:
                 probe.bind(('127.0.0.1', port))
