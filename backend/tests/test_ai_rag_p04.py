@@ -481,6 +481,15 @@ def test_terraform_generation_blocks_policy_bypass_and_empty_responses(p04_env, 
     comment_only = "# Unsupported: IAM resources and provisioners are forbidden."
     assert validate_terraform_syntax(comment_only)["valid"] is False
 
+    # 1c. Plain-text refusal/missing-parameter response preserves explanation instead of generic HCL-missing error
+    from services.terraform_service import _parse_fenced_terraform_response
+    parsed_refusal = _parse_fenced_terraform_response(
+        "I need a server-approved literal AMI ID to generate an aws_instance.", "Groq"
+    )
+    assert parsed_refusal["resource_type"] == "unsupported"
+    assert parsed_refusal["hcl"] == ""
+    assert "AMI ID" in parsed_refusal["description"]
+
     # 2. Policy-violating HCL (IAM user + local-exec) cannot pass static validation or reach propose_terraform
     disallowed_hcl = """
 resource "aws_iam_user" "backdoor" {
@@ -625,3 +634,44 @@ def test_ollama_think_disable_default_and_non_thinking_fallback(monkeypatch):
     assert resp2.status_code == 200
     assert len(calls) == 1
     assert "think" not in calls[0][1]
+
+
+def test_groq_model_default_and_env_override(monkeypatch):
+    from services.llm_service import DEFAULT_GROQ_MODEL, get_groq_model
+
+    monkeypatch.delenv("GROQ_MODEL", raising=False)
+    assert get_groq_model() == DEFAULT_GROQ_MODEL == "openai/gpt-oss-120b"
+
+    monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
+    assert get_groq_model() == "openai/gpt-oss-20b"
+
+
+def test_compact_chat_context_bounds_large_scans_and_history():
+    from services.llm_service import MAX_CHAT_CONTEXT_CHARS, MAX_HISTORY_TURNS, _compact_scan_context, _trim_history
+
+    huge_scan = {
+        "aws_identity": {"account_id": "111111111111", "region": "us-east-1"},
+        "ec2": {
+            "status": "ok",
+            "count": 80,
+            "instances": [
+                {"id": f"i-{i:08x}", "name": f"srv-{i}", "type": "t3.micro", "state": "running", "extra_blob": "x" * 400}
+                for i in range(80)
+            ],
+        },
+        "s3": {"status": "ok", "count": 20, "buckets": [{"name": f"b-{i}", "is_public": False, "raw_acl": "y" * 400} for i in range(20)]},
+        "security_groups": {"status": "ok", "count": 40, "security_groups": [{"id": f"sg-{i}", "name": f"g-{i}", "open_to_internet": []} for i in range(40)]},
+        "cost_report": {"status": "complete", "current_month": {"amount": 10}, "by_service": [{"service": f"S{i}", "cost": i} for i in range(40)]},
+        "cost_current_month": {"amount": 10},
+        "cost_monthly_trend": [{"month": "2026-11", "cost": 9}],
+        "cost_by_service": [{"service": f"S{i}", "cost": i} for i in range(40)],
+    }
+    compact = _compact_scan_context(huge_scan)
+    assert len(compact) <= MAX_CHAT_CONTEXT_CHARS
+    assert "extra_blob" not in compact
+    assert "raw_acl" not in compact
+
+    long_history = [{"role": "user" if i % 2 == 0 else "assistant", "content": "z" * 3000} for i in range(20)]
+    trimmed = _trim_history(long_history)
+    assert len(trimmed) == MAX_HISTORY_TURNS
+    assert all(len(m["content"]) <= 1500 for m in trimmed)

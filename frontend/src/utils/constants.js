@@ -7,10 +7,10 @@ export const CHART_COLORS = {
 }
 
 export const QUICK_REQUESTS = [
-  'EC2 t3.micro + security group',
-  'S3 bucket with versioning',
-  'VPC with public + private subnets',
-  'IAM role for EC2 with S3 read',
+  'Private encrypted S3 bucket with versioning and public access block',
+  'Private VPC (10.0.0.0/16) with two private subnets',
+  'Private VPC with HTTPS (443) security group',
+  'RSA-4096 SSH key pair (aws_key_pair + tls_private_key)',
 ]
 
 export const RESOURCE_TYPES = ['All', 'EC2', 'S3', 'IAM', 'VPC', 'Terraform', 'General']

@@ -8,6 +8,184 @@ from ollama_catalog import DEFAULT_MODEL
 
 load_dotenv()
 
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+MAX_CHAT_CONTEXT_CHARS = 12_000
+MAX_HISTORY_TURNS = 8
+MAX_HISTORY_MSG_CHARS = 1_500
+
+
+def get_groq_model() -> str:
+    """Return configured Groq chat model (overridable via GROQ_MODEL env var)."""
+    return os.getenv("GROQ_MODEL", "").strip() or DEFAULT_GROQ_MODEL
+
+
+def _compact_scan_context(scan_data: dict, max_chars: int = MAX_CHAT_CONTEXT_CHARS) -> str:
+    """Build a compact, deduplicated JSON summary of AWS scan + cost data for LLM chat prompts."""
+    if not isinstance(scan_data, dict):
+        return "{}"
+
+    ec2 = scan_data.get("ec2") or {}
+    s3 = scan_data.get("s3") or {}
+    iam = scan_data.get("iam") or {}
+    sgs = scan_data.get("security_groups") or {}
+    vpc = scan_data.get("vpc") or {}
+    sg_usage = scan_data.get("sg_usage") or {}
+    cost_report = scan_data.get("cost_report") or {}
+
+    compact = {
+        "aws_identity": scan_data.get("aws_identity"),
+        "ec2": {
+            "status": ec2.get("status"),
+            "count": ec2.get("count", 0),
+            "instances": [
+                {
+                    "id": i.get("id") or i.get("instance_id"),
+                    "name": i.get("name"),
+                    "type": i.get("type") or i.get("instance_type"),
+                    "state": i.get("state"),
+                    "public_ip": i.get("public_ip"),
+                    "private_ip": i.get("private_ip"),
+                    "security_groups": i.get("security_group_ids", []),
+                }
+                for i in (ec2.get("instances") or [])[:50]
+            ],
+        },
+        "s3": {
+            "status": s3.get("status"),
+            "count": s3.get("count", 0),
+            "buckets": [
+                {"name": b.get("name"), "is_public": b.get("is_public")}
+                for b in (s3.get("buckets") or [])[:100]
+            ],
+        },
+        "iam": {
+            "status": iam.get("status"),
+            "user_count": iam.get("user_count", 0),
+            "users": [
+                {
+                    "username": u.get("username"),
+                    "has_mfa": u.get("has_mfa"),
+                    "last_login": u.get("last_login"),
+                    "groups": u.get("groups", []),
+                    "attached_policies": [
+                        p["name"] if isinstance(p, dict) else p
+                        for p in (u.get("attached_policies") or [])
+                    ],
+                }
+                for u in (iam.get("users") or [])[:50]
+            ],
+        },
+        "security_groups": {
+            "status": sgs.get("status"),
+            "count": sgs.get("count", 0),
+            "dangerous_count": sum(
+                1 for sg in (sgs.get("security_groups") or []) if sg.get("is_dangerous")
+            ),
+            "items": [
+                {
+                    "id": sg.get("id") or sg.get("group_id"),
+                    "name": sg.get("name") or sg.get("group_name"),
+                    "vpc_id": sg.get("vpc_id"),
+                    "is_dangerous": sg.get("is_dangerous"),
+                    "open_ports": sg.get("open_to_internet", []),
+                }
+                for sg in (sgs.get("security_groups") or [])[:50]
+            ],
+        },
+        "vpc": {
+            "status": vpc.get("status"),
+            "count": vpc.get("count", 0),
+            "vpcs": [
+                {
+                    "id": v.get("id") or v.get("vpc_id"),
+                    "name": v.get("name"),
+                    "cidr": v.get("cidr") or v.get("cidr_block"),
+                    "is_default": v.get("is_default"),
+                    "subnet_count": v.get("subnet_count"),
+                }
+                for v in (vpc.get("vpcs") or [])[:30]
+            ],
+        },
+        "sg_usage": {
+            "coverage": sg_usage.get("coverage"),
+            "unused_count": sg_usage.get("unused_count"),
+            "unused_sg_ids": (sg_usage.get("unused_sg_ids") or [])[:50],
+            "attached": {
+                k: v
+                for k, v in (sg_usage.get("sg_usage") or {}).items()
+                if v
+            },
+        },
+    }
+
+    if cost_report or scan_data.get("cost_current_month") or scan_data.get("cost_by_service"):
+        by_service = cost_report.get("by_service") or scan_data.get("cost_by_service") or []
+        if isinstance(by_service, list):
+            by_service = by_service[:15]
+        compact["cost"] = {
+            "status": cost_report.get("status"),
+            "current_month": cost_report.get("current_month") or scan_data.get("cost_current_month"),
+            "comparison": cost_report.get("comparison"),
+            "monthly_trend": cost_report.get("monthly_trend") or scan_data.get("cost_monthly_trend"),
+            "by_service": by_service,
+        }
+
+    encoded = json.dumps(compact, separators=(",", ":"), default=str)
+    if len(encoded) <= max_chars:
+        return encoded
+
+    # If an account is unusually large, progressively trim detail lists while preserving counts.
+    for section, list_key in (
+        ("security_groups", "items"),
+        ("ec2", "instances"),
+        ("iam", "users"),
+        ("s3", "buckets"),
+        ("vpc", "vpcs"),
+    ):
+        items = compact[section].get(list_key)
+        if isinstance(items, list) and len(items) > 15:
+            compact[section][list_key] = items[:15]
+            compact[section]["truncated"] = True
+    compact["sg_usage"]["attached"] = dict(list(compact["sg_usage"]["attached"].items())[:15])
+    encoded = json.dumps(compact, separators=(",", ":"), default=str)
+    if len(encoded) <= max_chars:
+        return encoded
+    return encoded[: max_chars - 24] + '..."truncated":true}'
+
+
+def _trim_history(history: list) -> list[dict]:
+    cleaned = [
+        {
+            "role": m["role"],
+            "content": str(m.get("content") or m.get("text", ""))[:MAX_HISTORY_MSG_CHARS],
+        }
+        for m in (history or [])
+        if isinstance(m, dict) and m.get("role") in ("user", "assistant")
+    ]
+    return cleaned[-MAX_HISTORY_TURNS:]
+
+
+def _chat_system_prompt(scan_data: dict) -> str:
+    return (
+        "You are a friendly AWS cloud management assistant. "
+        "Answer the user's questions in plain, conversational English. "
+        "You have been given live data about their AWS account — use it to give accurate, specific answers.\n\n"
+        "AWS ACCOUNT DATA:\n"
+        f"{_compact_scan_context(scan_data)}\n\n"
+        "DATA GUIDE — key fields to know:\n"
+        "- sg_usage.attached: maps security group IDs to attached resources.\n"
+        "- sg_usage.unused_sg_ids: pre-computed list of security group IDs with zero attached resources.\n"
+        "- sg_usage.unused_count: total number of unused security groups.\n"
+        "- ec2.instances[].security_groups: which SGs each EC2 instance uses.\n"
+        "- cost: month-to-date spend (partial UTC month), completed-month comparison, monthly_trend, and by_service.\n\n"
+        "STRICT RULES:\n"
+        "- Respond ONLY in natural English sentences — never paste JSON, code blocks, or raw data into your reply\n"
+        "- Be specific: mention counts, resource IDs, and names by extracting them from the data above\n"
+        "- Be concise — 1 to 4 sentences unless the user asks for detail\n"
+        "- If the data does not contain what they asked, say so plainly\n"
+        "- Never say 'According to the data' or quote field names like 'count' or 'status'"
+    )
+
 
 class LLMProviderError(RuntimeError):
     """Structured error raised when an LLM provider call fails or returns empty content."""
@@ -121,31 +299,8 @@ async def chat_with_groq(
             "Groq is not configured. Ask the operator to configure GROQ_API_KEY on the server."
         )
 
-    system_prompt = (
-        "You are a friendly AWS cloud management assistant. "
-        "Answer the user's questions in plain, conversational English. "
-        "You have been given live data about their AWS account — use it to give accurate, specific answers.\n\n"
-        "AWS ACCOUNT DATA:\n"
-        f"{json.dumps(scan_data, indent=2, default=str)}\n\n"
-        "DATA GUIDE — key fields to know:\n"
-        "- sg_usage.sg_usage: maps every security group ID to a list of attached resources. "
-        "An empty list means that security group is unused and safe to review for deletion.\n"
-        "- sg_usage.unused_sg_ids: pre-computed list of security group IDs with zero attached resources.\n"
-        "- sg_usage.unused_count: total number of unused security groups.\n"
-        "- ec2.instances[].security_group_ids: which SGs each EC2 instance uses.\n\n"
-        "STRICT RULES:\n"
-        "- Respond ONLY in natural English sentences — never paste JSON, code blocks, or raw data into your reply\n"
-        "- Be specific: mention counts, resource IDs, and names by extracting them from the data above\n"
-        "- Be concise — 1 to 4 sentences unless the user asks for detail\n"
-        "- If the data does not contain what they asked, say so plainly\n"
-        "- Never say 'According to the data' or quote field names like 'count' or 'status'"
-    )
-
-    clean_history = [
-        {"role": m["role"], "content": m.get("content") or m.get("text", "")}
-        for m in history
-        if m.get("role") in ("user", "assistant")
-    ]
+    system_prompt = _chat_system_prompt(scan_data)
+    clean_history = _trim_history(history)
 
     messages = [{"role": "system", "content": system_prompt}]
     messages = messages + clean_history
@@ -160,7 +315,7 @@ async def chat_with_groq(
                     "Content-Type": "application/json",
                 },
                 json={
-                    "model": "llama-3.3-70b-versatile",
+                    "model": get_groq_model(),
                     "messages": messages,
                     "temperature": 0.3,
                     "max_tokens": 1024,
@@ -200,114 +355,8 @@ async def chat_with_ollama(
     if history is None:
         history = []
 
-    ec2 = scan_data.get("ec2", {})
-    s3 = scan_data.get("s3", {})
-    iam = scan_data.get("iam", {})
-    sgs = scan_data.get("security_groups", {})
-    vpc = scan_data.get("vpc", {})
-
-    ec2_summary = [
-        {
-            "id": i.get("id") or i.get("instance_id"),
-            "name": i.get("name"),
-            "type": i.get("type") or i.get("instance_type"),
-            "state": i.get("state"),
-            "public_ip": i.get("public_ip"),
-            "private_ip": i.get("private_ip"),
-            "launch_time": i.get("launch_time"),
-            "security_groups": i.get("security_group_ids", []),
-        }
-        for i in ec2.get("instances", [])
-    ]
-
-    s3_summary = [
-        {
-            "name": b.get("name"),
-            "is_public": b.get("is_public"),
-            "created": b.get("created"),
-        }
-        for b in s3.get("buckets", [])
-    ]
-
-    iam_summary = [
-        {
-            "username": u.get("username"),
-            "has_mfa": u.get("has_mfa"),
-            "last_login": u.get("last_login"),
-            "groups": u.get("groups", []),
-            "attached_policies": [p["name"] if isinstance(p, dict) else p for p in u.get("attached_policies", [])],
-            "inline_policies": u.get("inline_policies", []),
-            "access_keys": u.get("access_keys", []),
-        }
-        for u in iam.get("users", [])
-    ]
-
-    sg_summary = [
-        {
-            "id": sg.get("id") or sg.get("group_id"),
-            "name": sg.get("name") or sg.get("group_name"),
-            "vpc_id": sg.get("vpc_id"),
-            "is_dangerous": sg.get("is_dangerous"),
-            "open_ports": sg.get("open_to_internet", []),
-        }
-        for sg in sgs.get("security_groups", [])
-    ]
-
-    vpc_summary = [
-        {
-            "id": v.get("id") or v.get("vpc_id"),
-            "name": v.get("name"),
-            "cidr": v.get("cidr") or v.get("cidr_block"),
-            "is_default": v.get("is_default"),
-            "state": v.get("state"),
-            "subnet_count": v.get("subnet_count"),
-        }
-        for v in vpc.get("vpcs", [])
-    ]
-
-    sg_usage_data = scan_data.get("sg_usage", {})
-
-    compact_summary = {
-        "ec2_count": ec2.get("count", 0),
-        "ec2_instances": ec2_summary,
-        "s3_count": s3.get("count", 0),
-        "s3_buckets": s3_summary,
-        "iam_user_count": iam.get("user_count", 0),
-        "iam_users": iam_summary,
-        "security_group_count": sgs.get("count", 0),
-        "dangerous_sg_count": sum(
-            1 for sg in sgs.get("security_groups", []) if sg.get("is_dangerous")
-        ),
-        "security_groups": sg_summary,
-        "vpc_count": vpc.get("count", 0),
-        "vpcs": vpc_summary,
-        "sg_usage": sg_usage_data,
-    }
-
-    system_prompt = (
-        "You are a friendly AWS cloud management assistant. "
-        "Answer the user's questions in plain, conversational English. "
-        "You have been given live data about their AWS account — use it to give accurate, specific answers.\n\n"
-        "AWS ACCOUNT DATA:\n"
-        f"{json.dumps(compact_summary, indent=2, default=str)}\n\n"
-        "DATA GUIDE — key fields to know:\n"
-        "- sg_usage.sg_usage: maps every security group ID to a list of attached resources. "
-        "An empty list means that security group is unused and safe to review for deletion.\n"
-        "- sg_usage.unused_sg_ids: pre-computed list of security group IDs with zero attached resources.\n"
-        "- sg_usage.unused_count: total number of unused security groups.\n\n"
-        "STRICT RULES:\n"
-        "- Respond ONLY in natural English sentences — never paste JSON, code blocks, or raw data into your reply\n"
-        "- Be specific: mention counts, resource IDs, and names by extracting them from the data above\n"
-        "- Be concise — 1 to 4 sentences unless the user asks for detail\n"
-        "- If the data does not contain what they asked, say so plainly\n"
-        "- Never say 'According to the data' or quote field names like 'count' or 'status'"
-    )
-
-    clean_history = [
-        {"role": m["role"], "content": m.get("content") or m.get("text", "")}
-        for m in history
-        if m.get("role") in ("user", "assistant")
-    ]
+    system_prompt = _chat_system_prompt(scan_data)
+    clean_history = _trim_history(history)
 
     messages = [{"role": "system", "content": system_prompt}]
     messages = messages + clean_history
@@ -465,7 +514,7 @@ async def request_llm_text(
                         "Content-Type": "application/json",
                     },
                     json={
-                        "model": "llama-3.3-70b-versatile",
+                        "model": get_groq_model(),
                         "messages": [{"role": "user", "content": prompt}],
                         "temperature": 0.3,
                         "max_tokens": 1024,
@@ -535,31 +584,8 @@ async def chat_with_anthropic(
             "Anthropic is not configured. Ask the operator to configure ANTHROPIC_API_KEY on the server."
         )
 
-    system_prompt = (
-        "You are a friendly AWS cloud management assistant. "
-        "Answer the user's questions in plain, conversational English. "
-        "You have been given live data about their AWS account — use it to give accurate, specific answers.\n\n"
-        "AWS ACCOUNT DATA:\n"
-        f"{json.dumps(scan_data, indent=2, default=str)}\n\n"
-        "DATA GUIDE — key fields to know:\n"
-        "- sg_usage.sg_usage: maps every security group ID to a list of attached resources. "
-        "An empty list means that security group is unused and safe to review for deletion.\n"
-        "- sg_usage.unused_sg_ids: pre-computed list of security group IDs with zero attached resources.\n"
-        "- sg_usage.unused_count: total number of unused security groups.\n"
-        "- ec2.instances[].security_group_ids: which SGs each EC2 instance uses.\n\n"
-        "STRICT RULES:\n"
-        "- Respond ONLY in natural English sentences — never paste JSON, code blocks, or raw data into your reply\n"
-        "- Be specific: mention counts, resource IDs, and names by extracting them from the data above\n"
-        "- Be concise — 1 to 4 sentences unless the user asks for detail\n"
-        "- If the data does not contain what they asked, say so plainly\n"
-        "- Never say 'According to the data' or quote field names like 'count' or 'status'"
-    )
-
-    clean_history = [
-        {"role": m["role"], "content": m.get("content") or m.get("text", "")}
-        for m in history
-        if m.get("role") in ("user", "assistant")
-    ]
+    system_prompt = _chat_system_prompt(scan_data)
+    clean_history = _trim_history(history)
 
     messages = list(clean_history)
     messages.append({"role": "user", "content": message})
