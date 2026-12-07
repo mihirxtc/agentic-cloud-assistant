@@ -635,3 +635,34 @@ def test_groq_model_default_and_env_override(monkeypatch):
 
     monkeypatch.setenv("GROQ_MODEL", "openai/gpt-oss-20b")
     assert get_groq_model() == "openai/gpt-oss-20b"
+
+
+def test_compact_chat_context_bounds_large_scans_and_history():
+    from services.llm_service import MAX_CHAT_CONTEXT_CHARS, MAX_HISTORY_TURNS, _compact_scan_context, _trim_history
+
+    huge_scan = {
+        "aws_identity": {"account_id": "111111111111", "region": "us-east-1"},
+        "ec2": {
+            "status": "ok",
+            "count": 80,
+            "instances": [
+                {"id": f"i-{i:08x}", "name": f"srv-{i}", "type": "t3.micro", "state": "running", "extra_blob": "x" * 400}
+                for i in range(80)
+            ],
+        },
+        "s3": {"status": "ok", "count": 20, "buckets": [{"name": f"b-{i}", "is_public": False, "raw_acl": "y" * 400} for i in range(20)]},
+        "security_groups": {"status": "ok", "count": 40, "security_groups": [{"id": f"sg-{i}", "name": f"g-{i}", "open_to_internet": []} for i in range(40)]},
+        "cost_report": {"status": "complete", "current_month": {"amount": 10}, "by_service": [{"service": f"S{i}", "cost": i} for i in range(40)]},
+        "cost_current_month": {"amount": 10},
+        "cost_monthly_trend": [{"month": "2026-11", "cost": 9}],
+        "cost_by_service": [{"service": f"S{i}", "cost": i} for i in range(40)],
+    }
+    compact = _compact_scan_context(huge_scan)
+    assert len(compact) <= MAX_CHAT_CONTEXT_CHARS
+    assert "extra_blob" not in compact
+    assert "raw_acl" not in compact
+
+    long_history = [{"role": "user" if i % 2 == 0 else "assistant", "content": "z" * 3000} for i in range(20)]
+    trimmed = _trim_history(long_history)
+    assert len(trimmed) == MAX_HISTORY_TURNS
+    assert all(len(m["content"]) <= 1500 for m in trimmed)
