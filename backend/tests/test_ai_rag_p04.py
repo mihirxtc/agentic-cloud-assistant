@@ -477,6 +477,10 @@ def test_terraform_generation_blocks_policy_bypass_and_empty_responses(p04_env, 
     assert missing["error"]
     assert missing["validation"]["valid"] is False
 
+    # 1b. Comment-only refusal HCL (no HCL blocks) must fail static validation
+    comment_only = "# Unsupported: IAM resources and provisioners are forbidden."
+    assert validate_terraform_syntax(comment_only)["valid"] is False
+
     # 2. Policy-violating HCL (IAM user + local-exec) cannot pass static validation or reach propose_terraform
     disallowed_hcl = """
 resource "aws_iam_user" "backdoor" {
@@ -593,3 +597,31 @@ def test_real_embedding_stack_pdf_replacement_restart_and_eval(tmp_path):
     assert "p04-real-pdf" in found_after_restart["sources"]
     assert "<retrieved_knowledge>" in found_after_restart["augmented_prompt"]
     assert restarted.delete_document("p04-real-pdf")["deleted_chunks"] == 1
+
+
+def test_ollama_think_disable_default_and_non_thinking_fallback(monkeypatch):
+    from services.llm_service import _post_ollama_chat
+
+    calls = []
+
+    class FakeClient:
+        async def post(self, url, json):
+            calls.append((url, dict(json)))
+            if json.get("think") is False and len(calls) == 1:
+                return httpx.Response(400, text='{"error":"llama3.2:3b does not support thinking"}')
+            return httpx.Response(200, json={"message": {"content": "ok"}})
+
+    monkeypatch.delenv("ACA_OLLAMA_THINK", raising=False)
+    resp = asyncio.run(_post_ollama_chat(FakeClient(), "http://localhost:11434", {"model": "llama3.2:3b", "messages": [], "stream": False}))
+    assert resp.status_code == 200
+    assert len(calls) == 2
+    assert calls[0][1]["think"] is False
+    assert "think" not in calls[1][1]
+
+    # When ACA_OLLAMA_THINK=true, think=False is not injected
+    calls.clear()
+    monkeypatch.setenv("ACA_OLLAMA_THINK", "true")
+    resp2 = asyncio.run(_post_ollama_chat(FakeClient(), "http://localhost:11434", {"model": "qwen3.5:4b", "messages": [], "stream": False}))
+    assert resp2.status_code == 200
+    assert len(calls) == 1
+    assert "think" not in calls[0][1]

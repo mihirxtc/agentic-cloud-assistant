@@ -1,0 +1,147 @@
+# Clean-Host Release Rehearsal & Release Notes (`P1.4`)
+
+This document defines the final `P1.4` clean-host release gate and the v1.0.0
+release-notes template for **Agentic Cloud Assistant** (single-operator,
+single-AWS-account deployment).
+
+> **Pass condition:** A second operator on a clean machine completes every
+> rehearsal step below using only published instructions and tagged release
+> artifacts—with zero source edits and zero undocumented commands—and records
+> the dated run in `status.md` before tagging the release.
+
+---
+
+## 1. Exact Pinned Versions (v1.0.0 Candidate)
+
+| Component | Pinned Version / Source |
+| --- | --- |
+| Python runtime | `3.11` (`backend/requirements.txt`, `backend/requirements-test.txt`) |
+| Node.js runtime | `22.12+` (`frontend/package-lock.json`) |
+| Web / MCP framework | `fastapi==0.165.2`, `fastmcp==3.4.13`, `uvicorn==0.55.0` |
+| Vector store & embeddings | `chromadb==1.5.9`, `sentence-transformers==6.3.0`, `transformers==5.26.0`, `all-MiniLM-L6-v2` (baked offline via `HF_HUB_OFFLINE=1`) |
+| PDF ingestion | `pypdf==7.3.0` |
+| Terraform job container | Terraform `1.17.1`, `hashicorp/aws=5.100.0`, `hashicorp/random=3.7.2`, `hashicorp/tls=4.1.0` (`backend/runner/Dockerfile.job`) |
+| HTTPS reverse proxy overlay | `caddy:2.10.2-alpine` (`docker-compose.https.example.yml`) |
+| Frontend build | React + Vite 8 (`59.13 kB` main bundle, lazy-loaded panels) |
+
+---
+
+## 2. Clean-Host Rehearsal Procedure
+
+Run on a clean Linux/Docker host (or fresh VM) with zero pre-existing
+`agentic-cloud-assistant` containers or volumes:
+
+### Step A — Clean Install & Pre-Flight Validation
+1. Check out the exact candidate commit and export `ACA_RELEASE_VERSION`:
+   ```bash
+   export ACA_RELEASE_VERSION=v1.0.0-rc1
+   cp backend/.env.example backend/.env && chmod 600 backend/.env
+   cp backend/runner/config.example.json backend/runner/config.json && chmod 600 backend/runner/config.json
+   ```
+2. Generate operator password hash (`python -m services.auth hash-password`),
+   configure `ACA_ALLOWED_ORIGINS=https://<domain>`, `ACA_COOKIE_SECURE=true`,
+   `DEBUG=false`, `ACA_AWS_ACCOUNT_ID=<12-digit-sandbox-account>`, one LLM
+   provider (`GROQ_API_KEY`, `ANTHROPIC_API_KEY`, or `OLLAMA_BASE_URL`), and
+   `ACA_DOMAIN=<domain>`.
+3. Build pinned images and capture immutable `ACA_JOB_IMAGE`:
+   ```bash
+   docker compose --profile build build terraform-job
+   export ACA_JOB_IMAGE="$(docker image inspect aca-terraform-job:step7 --format '{{.Id}}')"
+   docker compose build backend job-worker terraform-runner terraform-egress frontend
+   docker compose --profile setup run --rm runner-token-init
+   ```
+4. Validate configuration before startup (must exit `0` without printing secrets):
+   ```bash
+   cd backend && python -m services.deploy_check --mode production
+   ```
+5. Start the stack with the HTTPS overlay:
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.https.example.yml up -d
+   ```
+6. Verify readiness endpoints return HTTP `200`:
+   - `GET /health`, `GET /ready`
+   - Authenticated `GET /ready/jobs`, `GET /ready/terraform`, `GET /ready/alerts`
+
+### Step B — End-to-End Operator Workflow (Sandbox Account Only)
+1. **Login & session security:** Sign in at `https://<domain>`; confirm
+   `HttpOnly` + `Secure` + `SameSite=Strict` cookie and CSRF enforcement.
+2. **AWS identity verification:** Verify pinned account ID and region via
+   `GET /auth/aws-identity`. Confirm wrong-account and wrong-region requests fail closed.
+3. **Complete & partial scan coverage:** Run a full scan (complete coverage,
+   check score shown). Run a restricted-permission scan and verify partial
+   coverage omits the check score and lists uninspected services.
+4. **Proposal & rejection:** Generate a remediation proposal (or direct SG
+   revocation) and reject it—confirm zero AWS mutations and audit event recorded.
+5. **Digest-bound approval, apply & rescan:** Create a disposable sandbox
+   proposal per [docs/sandbox-acceptance.md](sandbox-acceptance.md), approve
+   with its exact `approval_digest`, confirm single execution and CloudTrail
+   parity, then run a post-change rescan.
+6. **Evidence report export (`P1.3`):** Export the workflow report in Markdown
+   and JSON via **Execution History** UI and `GET /reports/evidence`; verify
+   before/after coverage, approval digest, outcome, and credential/private-CIDR redaction.
+7. **Knowledge base & AI resilience (`P0.4`):** Upload a PDF, replace it,
+   restart `backend` + `job-worker`, and confirm filtered retrieval still returns
+   the replaced document.
+
+### Step C — Backup, Restore & Credential Rotation
+1. **Five-volume backup & restore:** Stop writers (`docker compose stop backend job-worker terraform-runner`),
+   back up `app_data`, `chroma_data`, `terraform_workdirs`, `runner_control`,
+   and `runner_credentials` with `tar --numeric-owner`, encrypt with
+   `gpg --symmetric --cipher-algo AES256`, restore into fresh volumes per
+   [docs/operations.md](operations.md), and confirm `/ready`, `/auth/session`,
+   Chroma queries, and execution history survive.
+2. **Record backup timestamp & alert check:** Run `python -m services.alerts record-backup`
+   and verify `GET /ready/alerts` reports `status: "ok"`.
+3. **Credential rotation:** Rotate the operator password hash, MCP bearer token,
+   and runner shared token following the rotation runbook in `docs/operations.md`;
+   confirm old tokens/sessions are rejected and new credentials pass `/ready/terraform`.
+4. **Clean up sandbox resources:** Run separately approved destroy for any
+   sandbox Terraform resources and confirm zero residual billable resources.
+
+### Step D — Tag & Publish
+Only after `P0.3`, `P0.4`, and Steps A–C above are recorded with dated results
+in `status.md`:
+```bash
+git checkout main
+git pull --ff-only origin main
+git tag -a v1.0.0 -m "Agentic Cloud Assistant v1.0.0"
+git push origin v1.0.0
+```
+
+---
+
+## 3. Release Notes Template (v1.0.0)
+
+### Scope & Supported Resources
+- **Target deployment:** Single operator, single pinned AWS account (`ACA_AWS_ACCOUNT_ID`).
+- **Read-only AWS scanners (5 services, 7 deterministic rules):**
+  - EC2 instances & Security Groups (`SSH_PORT_OPEN`, `RDP_PORT_OPEN`, `UNRESTRICTED_ALL_TRAFFIC` across port ranges, protocols, IPv4 `0.0.0.0/0`, IPv6 `::/0`)
+  - S3 buckets (`S3_BUCKET_PUBLIC` inspecting bucket/account Public Access Block, ACL, and policy status; does not perform anonymous object reads)
+  - IAM users (`IAM_USER_NO_MFA`, `IAM_USER_INACTIVE` for 90+ day console inactivity; programmatic key activity is not asserted as inactive)
+  - VPCs (`DEFAULT_VPC_IN_USE`)
+  - Cost Explorer (`GetCostAndUsage` UTC month-to-date and completed-month comparison; estimated UnblendedCost, not final invoices)
+- **Guarded remediation & Terraform runner:**
+  - Direct EC2 public ingress revocation (`revoke_open_ingress_rule`) with exact drift detection before mutation.
+  - Isolated non-root Docker Terraform runner (`runner/policy.py` allowlist): private S3 buckets (with mandatory Public Access Block, versioning, AES256 encryption), VPCs, private subnets, security groups, bounded EC2 instances, key pairs, `random_id`, and RSA-4096 `tls_private_key.ssh`.
+  - All mutations require explicit human review, SHA-256 `approval_digest`, target locks, one-shot runner ledger enforcement, and separate destroy plans.
+- **Knowledge Base & Evidence Export:**
+  - Local persistent ChromaDB (`1.5.9`) with `all-MiniLM-L6-v2` embeddings, `pypdf` (`7.3.0`) ingestion, journaled atomic replacement, and `<retrieved_knowledge>` prompt-injection delimiting.
+  - Redacted before/after workflow evidence reports (`GET /reports/evidence`, MCP tool, CLI, and UI download).
+
+### Explicit Gaps & Non-Goals (Deferred Post-v1)
+- Single-operator authentication only (multi-user RBAC / OIDC SSO is out of scope for v1).
+- Single pinned AWS account per deployment (cross-account `sts:AssumeRole` onboarding is deferred).
+- Does not scan RDS, EBS encryption, CloudTrail, KMS, Lambda, EKS, or IAM password policy/root MFA.
+- No scheduled unattended background scans or automated remediation without human approval.
+- Upstream `chromadb 1.5.9` carries 5 OSV advisories (`PYSEC-2026-311`, `3813..3815`) with no published fix yet; mitigated by local embedded `PersistentClient` (no network server exposed) and authenticated single-operator upload.
+
+### Persistent Data & Backup Requirements
+- Back up all **five** Docker volumes together while writers are stopped:
+  `app_data` (SQLite schema v5 + locks), `chroma_data`, `terraform_workdirs`,
+  `runner_control` (one-shot execution ledger), and `runner_credentials`.
+- Read-only job results are automatically pruned per `ACA_JOB_RETENTION_DAYS`
+  (default `7`) and `ACA_MAX_STORED_JOBS` (default `200`); active jobs, locks,
+  approvals, runner evidence, and audit transitions are preserved permanently.
+- Recovery, interrupted-action reconciliation (`inspect_interrupted_action` →
+  `reconcile_action`), and five-secret rotation procedures are documented in
+  [docs/operations.md](operations.md).

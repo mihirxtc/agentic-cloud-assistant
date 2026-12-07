@@ -75,6 +75,28 @@ def _extract_anthropic_text(data: dict) -> str:
     return _require_text("\n".join(texts), "Anthropic")
 
 
+def _ollama_disable_think() -> bool:
+    return os.getenv("ACA_OLLAMA_THINK", "").strip().lower() not in ("1", "true", "yes")
+
+
+async def _post_ollama_chat(client: httpx.AsyncClient, base_url: str, payload: dict) -> httpx.Response:
+    """POST to Ollama /api/chat, disabling verbose thinking loops by default with fallback for non-thinking models."""
+    request_body = dict(payload)
+    sent_think_false = False
+    if _ollama_disable_think() and "think" not in request_body:
+        request_body["think"] = False
+        sent_think_false = True
+    response = await client.post(f"{base_url}/api/chat", json=request_body)
+    if (
+        sent_think_false
+        and response.status_code == 400
+        and "does not support thinking" in response.text.lower()
+    ):
+        request_body.pop("think", None)
+        response = await client.post(f"{base_url}/api/chat", json=request_body)
+    return response
+
+
 def _extract_ollama_text(data: dict) -> str:
     message = data.get("message")
     content = message.get("content") if isinstance(message, dict) else None
@@ -294,9 +316,10 @@ async def chat_with_ollama(
     try:
         base_url = (api_key or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
         async with httpx.AsyncClient(timeout=180.0) as client:
-            response = await client.post(
-                f"{base_url}/api/chat",
-                json={
+            response = await _post_ollama_chat(
+                client,
+                base_url,
+                {
                     "model": model_name,
                     "messages": messages,
                     "stream": False,
@@ -390,9 +413,10 @@ async def request_llm_text(
         base_url = (key or os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")).rstrip("/")
         try:
             async with httpx.AsyncClient(timeout=180.0) as client:
-                resp = await client.post(
-                    f"{base_url}/api/chat",
-                    json={
+                resp = await _post_ollama_chat(
+                    client,
+                    base_url,
+                    {
                         "model": model_name,
                         "messages": [{"role": "user", "content": prompt}],
                         "stream": False,
