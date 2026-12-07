@@ -83,6 +83,16 @@ def _parse_fenced_terraform_response(raw: object, provider: str) -> dict:
     hcl_match = re.search(r"```(?:hcl|terraform)\s*(.*?)```", raw, re.DOTALL | re.IGNORECASE)
     hcl = hcl_match.group(1).strip() if hcl_match else ""
     if not hcl:
+        # Preserve the model's plain-English policy refusal / missing-parameter explanation
+        # (e.g., asking for a server-approved AMI ID or refusing disallowed IAM resources).
+        cleaned = re.sub(r"```json\s*\{.*?\}\s*```", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
+        if cleaned:
+            summary = cleaned[:600] + ("…" if len(cleaned) > 600 else "")
+            return {
+                "hcl": "",
+                "resource_type": "unsupported",
+                "description": summary,
+            }
         raise ValueError(f"{provider} response contained no Terraform HCL code block.")
 
     json_match = re.search(r"```json\s*(\{.*?\})\s*```", raw, re.DOTALL | re.IGNORECASE)
@@ -251,8 +261,14 @@ async def generate_terraform(
         else:
             result = await generate_terraform_with_groq(request, api_key, existing_infra)
 
-        validation = validate_terraform_syntax(result["hcl"])
         is_explicit_refusal = str(result.get("resource_type", "")).strip().lower() == "unsupported"
+        if is_explicit_refusal and not result.get("hcl"):
+            validation = {
+                "valid": False,
+                "message": result.get("description") or "Request requires additional policy-approved parameters or is unsupported under Terraform runner policy.",
+            }
+        else:
+            validation = validate_terraform_syntax(result["hcl"])
 
         # Auto-retry once if validation fails (unless the model explicitly refused an unsupported request).
         if not validation["valid"] and result.get("hcl") and not is_explicit_refusal:
@@ -262,8 +278,14 @@ async def generate_terraform(
                 result = await generate_terraform_with_ollama(request, api_key, existing_infra, validation["message"], model_name=model_name)
             else:
                 result = await generate_terraform_with_groq(request, api_key, existing_infra, validation["message"])
-            validation = validate_terraform_syntax(result["hcl"])
             is_explicit_refusal = str(result.get("resource_type", "")).strip().lower() == "unsupported"
+            if is_explicit_refusal and not result.get("hcl"):
+                validation = {
+                    "valid": False,
+                    "message": result.get("description") or "Request is unsupported under Terraform runner policy.",
+                }
+            else:
+                validation = validate_terraform_syntax(result["hcl"])
 
         if is_explicit_refusal and validation["valid"]:
             validation = {"valid": False, "message": "Request is unsupported under Terraform runner policy."}

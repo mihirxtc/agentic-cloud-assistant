@@ -481,6 +481,15 @@ def test_terraform_generation_blocks_policy_bypass_and_empty_responses(p04_env, 
     comment_only = "# Unsupported: IAM resources and provisioners are forbidden."
     assert validate_terraform_syntax(comment_only)["valid"] is False
 
+    # 1c. Plain-text refusal/missing-parameter response preserves explanation instead of generic HCL-missing error
+    from services.terraform_service import _parse_fenced_terraform_response
+    parsed_refusal = _parse_fenced_terraform_response(
+        "I need a server-approved literal AMI ID to generate an aws_instance.", "Groq"
+    )
+    assert parsed_refusal["resource_type"] == "unsupported"
+    assert parsed_refusal["hcl"] == ""
+    assert "AMI ID" in parsed_refusal["description"]
+
     # 2. Policy-violating HCL (IAM user + local-exec) cannot pass static validation or reach propose_terraform
     disallowed_hcl = """
 resource "aws_iam_user" "backdoor" {

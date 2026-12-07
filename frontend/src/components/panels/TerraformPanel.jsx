@@ -388,20 +388,22 @@ export default function TerraformPanel({ model, awsRegion, prefill, onPrefillCon
               </div>
             )}
 
-            <div style={{ position: 'relative' }}>
-              <div style={{ position: 'absolute', top: 8, right: 8, zIndex: 2, display: 'flex', gap: 6 }}>
-                <button className="aca-btn-ghost small"
-                  style={{ background: 'var(--bg-elevated)' }}
-                  onClick={download}>
-                  ↓ Download
-                </button>
-                <button className="aca-btn-ghost small" onClick={copy}
-                  style={{ background: 'var(--bg-elevated)' }}>
-                  {copied ? '✓ Copied' : 'Copy'}
-                </button>
+            {result.hcl && (
+              <div style={{ position: 'relative' }}>
+                <div style={{ position: 'absolute', top: 8, right: 8, zIndex: 2, display: 'flex', gap: 6 }}>
+                  <button className="aca-btn-ghost small"
+                    style={{ background: 'var(--bg-elevated)' }}
+                    onClick={download}>
+                    ↓ Download
+                  </button>
+                  <button className="aca-btn-ghost small" onClick={copy}
+                    style={{ background: 'var(--bg-elevated)' }}>
+                    {copied ? '✓ Copied' : 'Copy'}
+                  </button>
+                </div>
+                <pre className="aca-code" style={{ maxHeight: 360, margin: 0 }}>{result.hcl}</pre>
               </div>
-              <pre className="aca-code" style={{ maxHeight: 360, margin: 0 }}>{result.hcl}</pre>
-            </div>
+            )}
 
             <div>
               <button className="aca-btn-primary" onClick={() => setShowExec(true)} disabled={showExec || !result.validation?.valid}>
