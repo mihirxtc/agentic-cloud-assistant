@@ -1,4 +1,8 @@
 from datetime import datetime, timezone
+import hashlib
+
+
+NINETY_DAYS_SECONDS = 90 * 24 * 60 * 60
 
 
 def port_exposed(entry: dict, port: int) -> bool:
@@ -13,6 +17,37 @@ def port_exposed(entry: dict, port: int) -> bool:
 
 
 SEVERITY_ORDER = {"HIGH": 0, "MEDIUM": 1, "LOW": 2}
+
+
+def stable_finding_id(
+    rule: str,
+    resource_id: str,
+    account_id: str = "",
+    region: str = "",
+    discriminator: str = "",
+) -> str:
+    """Deterministic content-addressed finding ID independent of list ordering."""
+    canonical = "|".join((
+        (account_id or "_").strip(),
+        (region or "_").strip(),
+        (rule or "_").strip(),
+        (resource_id or "_").strip(),
+        (discriminator or "").strip(),
+    ))
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+    return f"fnd_{digest}"
+
+
+def _parse_iso_utc(value) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip())
+    except (ValueError, TypeError):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def make_finding(
@@ -40,7 +75,7 @@ def make_finding(
     }
 
 
-def check_ssh_port_open(security_groups_data: dict) -> list:
+def check_ssh_port_open(security_groups_data: dict, account_id: str = "", region: str = "") -> list:
     """Return HIGH findings for security groups with SSH (port 22) open to the internet."""
     findings = []
 
@@ -50,13 +85,13 @@ def check_ssh_port_open(security_groups_data: dict) -> list:
 
         security_groups = security_groups_data.get("security_groups", [])
 
-        for i, sg in enumerate(security_groups):
+        for sg in security_groups:
             sg_id = sg.get("id", "unknown")
             sg_name = sg.get("name", "unknown")
 
             for entry in sg.get("open_to_internet", []):
                 if port_exposed(entry, 22):
-                    finding_id = f"SSH_PORT_OPEN-{sg_id}-{i}"
+                    finding_id = stable_finding_id("SSH_PORT_OPEN", sg_id, account_id=account_id, region=region)
 
                     findings.append(
                         make_finding(
@@ -75,9 +110,14 @@ def check_ssh_port_open(security_groups_data: dict) -> list:
                                 "Restrict port 22 to specific trusted IP addresses "
                                 "only. Review and remove the public IPv4/IPv6 rules."
                             ),
-                            metadata={"port": 22, "group_name": sg_name, "protocol": entry.get("protocol"),
-                                      "from_port": entry.get("port"), "to_port": entry.get("to_port", entry.get("port")),
-                                      "sources": entry.get("sources", [])},
+                            metadata={
+                                "port": 22,
+                                "group_name": sg_name,
+                                "protocol": entry.get("protocol"),
+                                "from_port": entry.get("port"),
+                                "to_port": entry.get("to_port", entry.get("port")),
+                                "sources": entry.get("sources", []),
+                            },
                         )
                     )
                     break
@@ -88,7 +128,7 @@ def check_ssh_port_open(security_groups_data: dict) -> list:
     return findings
 
 
-def check_rdp_port_open(security_groups_data: dict) -> list:
+def check_rdp_port_open(security_groups_data: dict, account_id: str = "", region: str = "") -> list:
     """Return HIGH findings for security groups with RDP (port 3389) open to the internet."""
     findings = []
 
@@ -98,13 +138,13 @@ def check_rdp_port_open(security_groups_data: dict) -> list:
 
         security_groups = security_groups_data.get("security_groups", [])
 
-        for i, sg in enumerate(security_groups):
+        for sg in security_groups:
             sg_id = sg.get("id", "unknown")
             sg_name = sg.get("name", "unknown")
 
             for entry in sg.get("open_to_internet", []):
                 if port_exposed(entry, 3389):
-                    finding_id = f"RDP_PORT_OPEN-{sg_id}-{i}"
+                    finding_id = stable_finding_id("RDP_PORT_OPEN", sg_id, account_id=account_id, region=region)
 
                     findings.append(
                         make_finding(
@@ -123,9 +163,14 @@ def check_rdp_port_open(security_groups_data: dict) -> list:
                                 "Consider using AWS Systems Manager Session Manager "
                                 "instead of RDP for remote access."
                             ),
-                            metadata={"port": 3389, "group_name": sg_name, "protocol": entry.get("protocol"),
-                                      "from_port": entry.get("port"), "to_port": entry.get("to_port", entry.get("port")),
-                                      "sources": entry.get("sources", [])},
+                            metadata={
+                                "port": 3389,
+                                "group_name": sg_name,
+                                "protocol": entry.get("protocol"),
+                                "from_port": entry.get("port"),
+                                "to_port": entry.get("to_port", entry.get("port")),
+                                "sources": entry.get("sources", []),
+                            },
                         )
                     )
                     break
@@ -136,7 +181,7 @@ def check_rdp_port_open(security_groups_data: dict) -> list:
     return findings
 
 
-def check_s3_bucket_public(s3_data: dict) -> list:
+def check_s3_bucket_public(s3_data: dict, account_id: str = "", region: str = "") -> list:
     """Return HIGH findings for S3 buckets where is_public is True."""
     findings = []
 
@@ -146,11 +191,13 @@ def check_s3_bucket_public(s3_data: dict) -> list:
 
         buckets = s3_data.get("buckets", [])
 
-        for i, bucket in enumerate(buckets):
+        for bucket in buckets:
             bucket_name = bucket.get("name", "unknown")
 
             if bucket.get("is_public") is True:
-                finding_id = f"S3_BUCKET_PUBLIC-{bucket_name}-{i}"
+                finding_id = stable_finding_id(
+                    "S3_BUCKET_PUBLIC", bucket_name, account_id=account_id, region="global"
+                )
 
                 findings.append(
                     make_finding(
@@ -181,7 +228,7 @@ def check_s3_bucket_public(s3_data: dict) -> list:
     return findings
 
 
-def check_iam_user_no_mfa(iam_data: dict) -> list:
+def check_iam_user_no_mfa(iam_data: dict, account_id: str = "", region: str = "") -> list:
     """Return MEDIUM findings for IAM users with no MFA device enabled."""
     findings = []
 
@@ -191,11 +238,13 @@ def check_iam_user_no_mfa(iam_data: dict) -> list:
 
         users = iam_data.get("users", [])
 
-        for i, user in enumerate(users):
+        for user in users:
             username = user.get("username", "unknown")
 
             if user.get("has_mfa") is False:
-                finding_id = f"IAM_USER_NO_MFA-{username}-{i}"
+                finding_id = stable_finding_id(
+                    "IAM_USER_NO_MFA", username, account_id=account_id, region="global"
+                )
 
                 findings.append(
                     make_finding(
@@ -224,7 +273,7 @@ def check_iam_user_no_mfa(iam_data: dict) -> list:
     return findings
 
 
-def check_unrestricted_traffic(security_groups_data: dict) -> list:
+def check_unrestricted_traffic(security_groups_data: dict, account_id: str = "", region: str = "") -> list:
     """Return HIGH findings for security groups allowing all traffic.
 
     boto3 represents allow-all protocol as the string '-1', not an integer.
@@ -237,13 +286,15 @@ def check_unrestricted_traffic(security_groups_data: dict) -> list:
 
         security_groups = security_groups_data.get("security_groups", [])
 
-        for i, sg in enumerate(security_groups):
+        for sg in security_groups:
             sg_id = sg.get("id", "unknown")
             sg_name = sg.get("name", "unknown")
 
             for entry in sg.get("open_to_internet", []):
                 if str(entry.get("protocol")) == "-1":
-                    finding_id = f"UNRESTRICTED_ALL_TRAFFIC-{sg_id}-{i}"
+                    finding_id = stable_finding_id(
+                        "UNRESTRICTED_ALL_TRAFFIC", sg_id, account_id=account_id, region=region
+                    )
 
                     findings.append(
                         make_finding(
@@ -274,55 +325,41 @@ def check_unrestricted_traffic(security_groups_data: dict) -> list:
     return findings
 
 
-def check_iam_user_inactive(iam_data: dict) -> list:
+def check_iam_user_inactive(iam_data: dict, account_id: str = "", region: str = "") -> list:
     """Return LOW findings for IAM users inactive for 90+ days.
 
     Console use only: a never-used user must also be older than 90 days.
     """
     findings = []
 
-    NINETY_DAYS_SECONDS = 90 * 24 * 60 * 60
-
     try:
         if iam_data.get("status") not in ("ok", "partial"):
             return []
 
         users = iam_data.get("users", [])
-
         now_utc = datetime.now(timezone.utc)
 
-        for i, user in enumerate(users):
+        for user in users:
             username = user.get("username", "unknown")
             last_login = user.get("last_login")
 
             is_inactive = False
 
             if last_login == "Never":
-                try:
-                    created = datetime.fromisoformat(user.get("created", ""))
-                    if created.tzinfo is None:
-                        created = created.replace(tzinfo=timezone.utc)
-                    is_inactive = (now_utc - created).total_seconds() > NINETY_DAYS_SECONDS
-                except (ValueError, TypeError):
+                created = _parse_iso_utc(user.get("created", ""))
+                if created is None:
                     continue
-
+                is_inactive = (now_utc - created).total_seconds() > NINETY_DAYS_SECONDS
             elif last_login is not None:
-                try:
-                    last_login_dt = datetime.fromisoformat(str(last_login))
-
-                    if last_login_dt.tzinfo is None:
-                        last_login_dt = last_login_dt.replace(tzinfo=timezone.utc)
-
-                    age_seconds = (now_utc - last_login_dt).total_seconds()
-
-                    if age_seconds > NINETY_DAYS_SECONDS:
-                        is_inactive = True
-
-                except (ValueError, TypeError):
+                last_login_dt = _parse_iso_utc(str(last_login))
+                if last_login_dt is None:
                     continue
+                is_inactive = (now_utc - last_login_dt).total_seconds() > NINETY_DAYS_SECONDS
 
             if is_inactive:
-                finding_id = f"IAM_USER_INACTIVE-{username}-{i}"
+                finding_id = stable_finding_id(
+                    "IAM_USER_INACTIVE", username, account_id=account_id, region="global"
+                )
 
                 findings.append(
                     make_finding(
@@ -352,7 +389,7 @@ def check_iam_user_inactive(iam_data: dict) -> list:
     return findings
 
 
-def check_default_vpc(vpc_data: dict) -> list:
+def check_default_vpc(vpc_data: dict, account_id: str = "", region: str = "") -> list:
     """Return LOW findings where the AWS-managed default VPC is present."""
     findings = []
 
@@ -362,12 +399,14 @@ def check_default_vpc(vpc_data: dict) -> list:
 
         vpcs = vpc_data.get("vpcs", [])
 
-        for i, vpc in enumerate(vpcs):
+        for vpc in vpcs:
             vpc_id = vpc.get("id", "unknown")
             cidr = vpc.get("cidr", "unknown")
 
             if vpc.get("is_default") is True:
-                finding_id = f"DEFAULT_VPC_IN_USE-{vpc_id}-{i}"
+                finding_id = stable_finding_id(
+                    "DEFAULT_VPC_IN_USE", vpc_id, account_id=account_id, region=region
+                )
 
                 findings.append(
                     make_finding(
@@ -397,24 +436,365 @@ def check_default_vpc(vpc_data: dict) -> list:
     return findings
 
 
+def check_iam_root_no_mfa(iam_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH finding when IAM account summary confirms root MFA is disabled."""
+    try:
+        if iam_data.get("status") not in ("ok", "partial"):
+            return []
+        if iam_data.get("root_mfa_enabled") is not False:
+            return []
+        resource_id = f"account:{account_id}" if account_id else "root-account"
+        finding_id = stable_finding_id(
+            "IAM_ROOT_NO_MFA", resource_id, account_id=account_id, region="global"
+        )
+        return [
+            make_finding(
+                finding_id=finding_id,
+                resource_id=resource_id,
+                resource_type="IAM_ACCOUNT",
+                rule="IAM_ROOT_NO_MFA",
+                severity="HIGH",
+                title="AWS root account does not have MFA enabled",
+                description=(
+                    "The AWS account root user has unrestricted access to all resources "
+                    "and billing settings, and IAM account summary confirms MFA is disabled."
+                ),
+                recommendation=(
+                    "Enable a hardware or FIDO2 MFA device on the AWS root user immediately "
+                    "and avoid using the root account for day-to-day operations."
+                ),
+                metadata={"root_mfa_enabled": False},
+            )
+        ]
+    except Exception:
+        return []
+
+
+def check_iam_password_policy(iam_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM finding when IAM account password policy is missing or weak."""
+    try:
+        if iam_data.get("status") not in ("ok", "partial"):
+            return []
+        policy = iam_data.get("password_policy")
+        if not isinstance(policy, dict) or not isinstance(policy.get("exists"), bool):
+            return []
+
+        weaknesses = []
+        if policy["exists"] is False:
+            weaknesses.append("no_custom_password_policy")
+        else:
+            min_len = policy.get("minimum_password_length")
+            if not isinstance(min_len, int) or min_len < 14:
+                weaknesses.append(f"minimum_length_below_14 ({min_len})")
+            for field, label in (
+                ("require_uppercase_characters", "missing_uppercase"),
+                ("require_lowercase_characters", "missing_lowercase"),
+                ("require_numbers", "missing_numbers"),
+                ("require_symbols", "missing_symbols"),
+            ):
+                if policy.get(field) is not True:
+                    weaknesses.append(label)
+
+        if not weaknesses:
+            return []
+
+        resource_id = f"account:{account_id}" if account_id else "account-password-policy"
+        finding_id = stable_finding_id(
+            "IAM_PASSWORD_POLICY_WEAK", resource_id, account_id=account_id, region="global"
+        )
+        return [
+            make_finding(
+                finding_id=finding_id,
+                resource_id=resource_id,
+                resource_type="IAM_ACCOUNT",
+                rule="IAM_PASSWORD_POLICY_WEAK",
+                severity="MEDIUM",
+                title="IAM account password policy is missing or weak",
+                description=(
+                    "The IAM account password policy does not meet baseline complexity "
+                    f"and length standards (minimum 14 characters with uppercase, lowercase, "
+                    f"numbers, and symbols). Detected gaps: {', '.join(weaknesses)}."
+                ),
+                recommendation=(
+                    "Configure an IAM account password policy requiring at least 14 characters, "
+                    "uppercase, lowercase, numeric, and symbol characters, and password reuse prevention."
+                ),
+                metadata={"policy_exists": policy["exists"], "weaknesses": weaknesses},
+            )
+        ]
+    except Exception:
+        return []
+
+
+def check_iam_access_keys_stale(iam_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM findings for Active IAM access keys unused for 90+ days."""
+    findings = []
+    try:
+        if iam_data.get("status") not in ("ok", "partial"):
+            return []
+        now_utc = datetime.now(timezone.utc)
+        for user in iam_data.get("users", []):
+            username = user.get("username", "unknown")
+            keys = user.get("access_keys")
+            if not isinstance(keys, list):
+                continue
+            for key in keys:
+                if not isinstance(key, dict) or key.get("status") != "Active":
+                    continue
+                if key.get("last_used_status") == "unknown" or key.get("last_used") is None:
+                    continue
+                key_id = key.get("key_id", "unknown")
+                last_used = key.get("last_used")
+                is_stale = False
+                age_days = None
+
+                if last_used == "Never":
+                    created_dt = _parse_iso_utc(key.get("created", ""))
+                    if created_dt is None:
+                        continue
+                    age_seconds = (now_utc - created_dt).total_seconds()
+                    is_stale = age_seconds > NINETY_DAYS_SECONDS
+                    age_days = int(age_seconds // 86400)
+                else:
+                    used_dt = _parse_iso_utc(str(last_used))
+                    if used_dt is None:
+                        continue
+                    age_seconds = (now_utc - used_dt).total_seconds()
+                    is_stale = age_seconds > NINETY_DAYS_SECONDS
+                    age_days = int(age_seconds // 86400)
+
+                if is_stale:
+                    resource_id = f"{username}/{key_id}"
+                    finding_id = stable_finding_id(
+                        "IAM_ACCESS_KEY_STALE", resource_id, account_id=account_id, region="global"
+                    )
+                    findings.append(
+                        make_finding(
+                            finding_id=finding_id,
+                            resource_id=resource_id,
+                            resource_type="IAM_ACCESS_KEY",
+                            rule="IAM_ACCESS_KEY_STALE",
+                            severity="MEDIUM",
+                            title="Active IAM access key unused for 90+ days",
+                            description=(
+                                f"Active access key {key_id} for IAM user {username} has not "
+                                f"been used in over 90 days (last used: {last_used}). Unused "
+                                f"long-lived credentials increase blast radius if leaked."
+                            ),
+                            recommendation=(
+                                "Deactivate and delete unused IAM access keys, or rotate "
+                                "credentials and migrate workloads to short-lived IAM roles."
+                            ),
+                            metadata={
+                                "username": username,
+                                "key_id": key_id,
+                                "last_used": last_used,
+                                "inactive_days": age_days,
+                            },
+                        )
+                    )
+    except Exception:
+        return []
+    return findings
+
+
+def check_ebs_volumes_unencrypted(ebs_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM findings for EBS volumes with encryption disabled."""
+    findings = []
+    try:
+        if ebs_data.get("status") not in ("ok", "partial"):
+            return []
+        for vol in ebs_data.get("volumes", []):
+            if not isinstance(vol, dict) or vol.get("encrypted") is not False:
+                continue
+            vol_id = vol.get("id", "unknown")
+            finding_id = stable_finding_id(
+                "EBS_VOLUME_UNENCRYPTED", vol_id, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=vol_id,
+                    resource_type="EBS_VOLUME",
+                    rule="EBS_VOLUME_UNENCRYPTED",
+                    severity="MEDIUM",
+                    title="EBS volume is not encrypted at rest",
+                    description=(
+                        f"EBS volume {vol_id} ({vol.get('size_gb', '?')} GiB, "
+                        f"state: {vol.get('state', 'unknown')}) does not have encryption at rest enabled."
+                    ),
+                    recommendation=(
+                        "Enable EBS encryption by default in this region and migrate this "
+                        "volume by creating an encrypted snapshot copy and replacing the volume."
+                    ),
+                    metadata={
+                        "volume_id": vol_id,
+                        "volume_type": vol.get("volume_type"),
+                        "size_gb": vol.get("size_gb"),
+                        "state": vol.get("state"),
+                        "availability_zone": vol.get("availability_zone"),
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_rds_instances_public(rds_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH findings for RDS DB instances marked publicly accessible."""
+    findings = []
+    try:
+        if rds_data.get("status") not in ("ok", "partial"):
+            return []
+        for db in rds_data.get("instances", []):
+            if not isinstance(db, dict) or db.get("publicly_accessible") is not True:
+                continue
+            db_id = db.get("id", "unknown")
+            finding_id = stable_finding_id(
+                "RDS_INSTANCE_PUBLIC", db_id, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=db_id,
+                    resource_type="RDS_INSTANCE",
+                    rule="RDS_INSTANCE_PUBLIC",
+                    severity="HIGH",
+                    title="RDS database instance is publicly accessible",
+                    description=(
+                        f"RDS instance {db_id} (engine: {db.get('engine', 'unknown')}) has "
+                        f"PubliclyAccessible enabled, assigning a public DNS endpoint that "
+                        f"can expose the database if security groups permit external traffic."
+                    ),
+                    recommendation=(
+                        "Disable PubliclyAccessible on the DB instance, place it in private "
+                        "subnets, and restrict security group ingress to application subnets only."
+                    ),
+                    metadata={
+                        "db_instance_id": db_id,
+                        "engine": db.get("engine"),
+                        "instance_class": db.get("instance_class"),
+                        "storage_encrypted": db.get("storage_encrypted"),
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_rds_snapshots_public(rds_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH findings for manual RDS snapshots shared with 'all' AWS accounts."""
+    findings = []
+    try:
+        if rds_data.get("status") not in ("ok", "partial"):
+            return []
+        for snap in rds_data.get("snapshots", []):
+            if not isinstance(snap, dict) or snap.get("is_public") is not True:
+                continue
+            snap_id = snap.get("id", "unknown")
+            finding_id = stable_finding_id(
+                "RDS_SNAPSHOT_PUBLIC", snap_id, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=snap_id,
+                    resource_type="RDS_SNAPSHOT",
+                    rule="RDS_SNAPSHOT_PUBLIC",
+                    severity="HIGH",
+                    title="RDS manual snapshot is shared publicly",
+                    description=(
+                        f"Manual RDS snapshot {snap_id} (source DB: {snap.get('db_instance_id', 'unknown')}) "
+                        f"grants restore permissions to 'all' AWS accounts, exposing its data publicly."
+                    ),
+                    recommendation=(
+                        "Remove the 'all' value from the snapshot's restore attribute immediately "
+                        "and review whether sensitive data was exposed."
+                    ),
+                    metadata={
+                        "snapshot_id": snap_id,
+                        "db_instance_id": snap.get("db_instance_id"),
+                        "engine": snap.get("engine"),
+                        "encrypted": snap.get("encrypted"),
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_cloudtrail_multi_region(cloudtrail_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH finding when no active multi-region CloudTrail trail is logging."""
+    try:
+        if cloudtrail_data.get("status") not in ("ok", "partial"):
+            return []
+        if cloudtrail_data.get("has_active_multi_region_trail") is not False:
+            return []
+        resource_id = f"account:{account_id}" if account_id else "cloudtrail"
+        finding_id = stable_finding_id(
+            "CLOUDTRAIL_NOT_MULTI_REGION", resource_id, account_id=account_id, region="global"
+        )
+        trails = cloudtrail_data.get("trails", [])
+        trail_count = len(trails) if isinstance(trails, list) else 0
+        return [
+            make_finding(
+                finding_id=finding_id,
+                resource_id=resource_id,
+                resource_type="CLOUDTRAIL_ACCOUNT",
+                rule="CLOUDTRAIL_NOT_MULTI_REGION",
+                severity="HIGH",
+                title="No active multi-region CloudTrail trail is logging",
+                description=(
+                    f"Inspected {trail_count} CloudTrail trail(s) and found no multi-region "
+                    f"trail currently logging management events. Without multi-region logging, "
+                    f"unauthorized activity in other regions can go unrecorded."
+                ),
+                recommendation=(
+                    "Create or enable a multi-region CloudTrail trail with log file validation "
+                    "delivering logs to a private, encrypted S3 bucket."
+                ),
+                metadata={"observed_trail_count": trail_count, "has_active_multi_region_trail": False},
+            )
+        ]
+    except Exception:
+        return []
+
+
 def run_security_analysis(scan_data: dict) -> list:
-    """Run all 7 security rules and return findings sorted HIGH → MEDIUM → LOW."""
+    """Run all 14 deterministic security rules and return findings sorted HIGH → MEDIUM → LOW."""
+    identity = scan_data.get("aws_identity") if isinstance(scan_data.get("aws_identity"), dict) else {}
+    account_id = str(identity.get("account_id") or "")
+    region = str(identity.get("region") or "")
 
     security_groups_data = scan_data.get("security_groups", {})
     s3_data = scan_data.get("s3", {})
     iam_data = scan_data.get("iam", {})
     vpc_data = scan_data.get("vpc", {})
+    ebs_data = scan_data.get("ebs", {})
+    rds_data = scan_data.get("rds", {})
+    cloudtrail_data = scan_data.get("cloudtrail", {})
 
     all_findings = []
 
-    all_findings.extend(check_ssh_port_open(security_groups_data))
-    all_findings.extend(check_rdp_port_open(security_groups_data))
-    all_findings.extend(check_s3_bucket_public(s3_data))
-    all_findings.extend(check_iam_user_no_mfa(iam_data))
-    all_findings.extend(check_unrestricted_traffic(security_groups_data))
-    all_findings.extend(check_iam_user_inactive(iam_data))
-    all_findings.extend(check_default_vpc(vpc_data))
+    all_findings.extend(check_ssh_port_open(security_groups_data, account_id=account_id, region=region))
+    all_findings.extend(check_rdp_port_open(security_groups_data, account_id=account_id, region=region))
+    all_findings.extend(check_s3_bucket_public(s3_data, account_id=account_id, region=region))
+    all_findings.extend(check_iam_user_no_mfa(iam_data, account_id=account_id, region=region))
+    all_findings.extend(check_unrestricted_traffic(security_groups_data, account_id=account_id, region=region))
+    all_findings.extend(check_iam_user_inactive(iam_data, account_id=account_id, region=region))
+    all_findings.extend(check_default_vpc(vpc_data, account_id=account_id, region=region))
+    all_findings.extend(check_iam_root_no_mfa(iam_data, account_id=account_id, region=region))
+    all_findings.extend(check_iam_password_policy(iam_data, account_id=account_id, region=region))
+    all_findings.extend(check_iam_access_keys_stale(iam_data, account_id=account_id, region=region))
+    all_findings.extend(check_ebs_volumes_unencrypted(ebs_data, account_id=account_id, region=region))
+    all_findings.extend(check_rds_instances_public(rds_data, account_id=account_id, region=region))
+    all_findings.extend(check_rds_snapshots_public(rds_data, account_id=account_id, region=region))
+    all_findings.extend(check_cloudtrail_multi_region(cloudtrail_data, account_id=account_id, region=region))
 
-    return sorted(all_findings, key=lambda f: SEVERITY_ORDER.get(f["severity"], 99))
-
-
+    return sorted(
+        all_findings,
+        key=lambda f: (SEVERITY_ORDER.get(f["severity"], 99), f["rule"], f["resource_id"], f["finding_id"]),
+    )

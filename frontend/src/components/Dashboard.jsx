@@ -3,6 +3,7 @@ import { useAuth } from '../contexts/useAuth'
 import { useApiKeys } from '../contexts/useApiKeys'
 import { computeHealthScore } from '../utils/scoring'
 import { callTool } from '../api/mcpClient'
+import { applyFindingStateToAssessment, clearFindingState, setFindingState } from '../api/findings'
 import toast from 'react-hot-toast'
 import JobsPanel from './panels/JobsPanel'
 import Topbar                from './ui/Topbar'
@@ -107,6 +108,32 @@ export default function Dashboard({ onOpenSettings }) {
     return result
   }, [keys])
 
+  const onUpdateFindingState = useCallback(async (finding, { state, reason = '', expiresAt = null }) => {
+    try {
+      let updated
+      if (state === 'active') {
+        updated = await clearFindingState(finding.finding_id)
+        toast.success('Finding restored to active')
+      } else {
+        updated = await setFindingState({
+          findingId: finding.finding_id,
+          state,
+          reason,
+          expiresAt,
+          accountId: awsIdentity?.account_id || finding.aws_identity?.account_id || '',
+          region: awsIdentity?.region || finding.aws_identity?.region || keys.region || '',
+          rule: finding.rule || '',
+          resourceId: finding.resource_id || '',
+        })
+        toast.success(state === 'suppressed' ? 'Finding suppressed' : 'Finding acknowledged')
+      }
+      setSecurity((prev) => applyFindingStateToAssessment(prev, finding.finding_id, updated))
+    } catch (error) {
+      toast.error(error.message)
+      throw error
+    }
+  }, [awsIdentity, keys.region])
+
   // Called by TerraformPanel / SecurityAgentPanel after a successful apply
   const onInfraChanged = useCallback(() => {
     setTimeout(runInfra, 3000) // brief delay so AWS state settles
@@ -140,7 +167,14 @@ export default function Dashboard({ onOpenSettings }) {
         />
         </Suspense>
         <Suspense fallback={<PanelFallback />}>
-        <SecurityPanel data={security} loading={securityLoading} onScan={runSecurity} onFix={onFix} onDirectFix={onDirectFix} />
+        <SecurityPanel
+          data={security}
+          loading={securityLoading}
+          onScan={runSecurity}
+          onFix={onFix}
+          onDirectFix={onDirectFix}
+          onUpdateFindingState={onUpdateFindingState}
+        />
         </Suspense>
         <Suspense fallback={<PanelFallback />}>
         <CostPanel data={cost} loading={costLoading} onLoad={runCost} />

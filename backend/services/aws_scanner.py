@@ -152,6 +152,7 @@ def _fetch_user_details(iam_client, user: dict) -> dict:
         except Exception as error:
             errors.append({"operation": "get_access_key_last_used", **_error(error)})
         access_keys.append({"key_id": key["AccessKeyId"][:12] + "...", "status": key["Status"],
+                            "created": str(key.get("CreateDate", "Unknown")),
                             "last_used": last_used, "last_used_status": "unknown" if last_used is None else "complete"})
     return {"username": username, "user_id": user.get("UserId", ""),
             "created": str(user.get("CreateDate", "Unknown")),
@@ -163,6 +164,48 @@ def _fetch_user_details(iam_client, user: dict) -> dict:
             "coverage": "partial" if errors else "complete"}
 
 
+def _fetch_iam_password_policy(iam_client):
+    try:
+        raw = iam_client.get_account_password_policy().get("PasswordPolicy")
+        if not isinstance(raw, dict):
+            return None, {"operation": "get_account_password_policy", "code": "InvalidResponse",
+                          "message": "AWS inspection failed; check permissions and retry."}
+        return {
+            "exists": True,
+            "minimum_password_length": raw.get("MinimumPasswordLength"),
+            "require_symbols": raw.get("RequireSymbols"),
+            "require_numbers": raw.get("RequireNumbers"),
+            "require_uppercase_characters": raw.get("RequireUppercaseCharacters"),
+            "require_lowercase_characters": raw.get("RequireLowercaseCharacters"),
+            "allow_users_to_change_password": raw.get("AllowUsersToChangePassword"),
+            "expire_passwords": raw.get("ExpirePasswords"),
+            "max_password_age": raw.get("MaxPasswordAge"),
+            "password_reuse_prevention": raw.get("PasswordReusePrevention"),
+            "hard_expiry": raw.get("HardExpiry"),
+        }, None
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "NoSuchEntity":
+            return {"exists": False}, None
+        return None, {"operation": "get_account_password_policy", **_error(error)}
+    except Exception as error:
+        return None, {"operation": "get_account_password_policy", **_error(error)}
+
+
+def _fetch_iam_root_mfa(iam_client):
+    try:
+        summary = iam_client.get_account_summary().get("SummaryMap")
+        if not isinstance(summary, dict) or "AccountMFAEnabled" not in summary:
+            return None, {"operation": "get_account_summary", "code": "InvalidResponse",
+                          "message": "AWS inspection failed; check permissions and retry."}
+        value = summary["AccountMFAEnabled"]
+        if not isinstance(value, (int, bool)):
+            return None, {"operation": "get_account_summary", "code": "InvalidResponse",
+                          "message": "AWS inspection failed; check permissions and retry."}
+        return bool(value), None
+    except Exception as error:
+        return None, {"operation": "get_account_summary", **_error(error)}
+
+
 @_scan("users")
 def scan_iam() -> dict:
     client = get_connection().client("iam")
@@ -171,7 +214,20 @@ def scan_iam() -> dict:
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
         users = list(executor.map(partial(_fetch_user_details, client), raw))
     errors.extend({"resource_id": user["username"], **error} for user in users for error in user["errors"])
-    return _result("users", users, errors, inventory_complete)
+    password_policy, policy_error = _fetch_iam_password_policy(client)
+    if policy_error:
+        errors.append(policy_error)
+    root_mfa_enabled, summary_error = _fetch_iam_root_mfa(client)
+    if summary_error:
+        errors.append(summary_error)
+    result = _result("users", users, errors, inventory_complete)
+    result["password_policy"] = password_policy
+    result["root_mfa_enabled"] = root_mfa_enabled
+    result["account_checks_status"] = {
+        "password_policy": "unknown" if password_policy is None else "complete",
+        "root_mfa": "unknown" if root_mfa_enabled is None else "complete",
+    }
+    return result
 
 
 @_scan("security_groups")
@@ -212,6 +268,154 @@ def scan_vpc(region: str = "") -> dict:
              "subnet_count": None if failures else sum(sn["VpcId"] == vpc["VpcId"] for sn in subnets),
              "subnet_count_status": "unknown" if failures else "complete"} for vpc in raw]
     return _result("vpcs", vpcs, errors, inventory_complete)
+
+
+@_scan("volumes")
+def scan_ebs(region: str = "") -> dict:
+    """Inspect EBS volumes and encryption status in the selected region."""
+    client = get_connection(region).client("ec2", region_name=region)
+    raw, errors = _pages(client, "describe_volumes", "Volumes")
+    volumes = [{
+        "id": vol.get("VolumeId", ""),
+        "name": next((t["Value"] for t in vol.get("Tags", []) if t["Key"] == "Name"), ""),
+        "size_gb": vol.get("Size"),
+        "volume_type": vol.get("VolumeType", ""),
+        "state": vol.get("State", ""),
+        "encrypted": vol.get("Encrypted") if isinstance(vol.get("Encrypted"), bool) else None,
+        "kms_key_id": vol.get("KmsKeyId"),
+        "availability_zone": vol.get("AvailabilityZone", ""),
+        "attachments": [
+            {"instance_id": att.get("InstanceId", ""), "device": att.get("Device", ""), "state": att.get("State", "")}
+            for att in vol.get("Attachments", [])
+        ],
+    } for vol in raw]
+    return _result("volumes", volumes, errors, not errors)
+
+
+@_scan("instances")
+def scan_rds(region: str = "") -> dict:
+    """Inspect RDS DB instances and manual DB snapshots for public exposure."""
+    client = get_connection(region).client("rds", region_name=region)
+    raw_instances, inst_errors = _pages(client, "describe_db_instances", "DBInstances")
+    raw_snapshots, snap_list_errors = _pages(client, "describe_db_snapshots", "DBSnapshots", SnapshotType="manual")
+    errors = list(inst_errors) + list(snap_list_errors)
+    inventory_complete = not inst_errors and not snap_list_errors
+
+    instances = [{
+        "id": db.get("DBInstanceIdentifier", ""),
+        "engine": db.get("Engine", ""),
+        "engine_version": db.get("EngineVersion", ""),
+        "instance_class": db.get("DBInstanceClass", ""),
+        "status": db.get("DBInstanceStatus", ""),
+        "publicly_accessible": db.get("PubliclyAccessible") if isinstance(db.get("PubliclyAccessible"), bool) else None,
+        "storage_encrypted": db.get("StorageEncrypted") if isinstance(db.get("StorageEncrypted"), bool) else None,
+        "multi_az": db.get("MultiAZ") if isinstance(db.get("MultiAZ"), bool) else None,
+        "vpc_id": (db.get("DBSubnetGroup") or {}).get("VpcId"),
+    } for db in raw_instances]
+
+    snapshots = []
+    for snap in raw_snapshots:
+        snap_id = snap.get("DBSnapshotIdentifier", "")
+        snap_errors = []
+        is_public = None
+        try:
+            attrs = client.describe_db_snapshot_attributes(DBSnapshotIdentifier=snap_id)
+            result_obj = attrs.get("DBSnapshotAttributesResult")
+            attr_list = result_obj.get("DBSnapshotAttributes") if isinstance(result_obj, dict) else None
+            if not isinstance(attr_list, list):
+                raise ValueError("Invalid snapshot attributes response")
+            restore_values = [
+                val
+                for attr in attr_list
+                if isinstance(attr, dict) and attr.get("AttributeName") == "restore"
+                for val in (attr.get("AttributeValues") or [])
+            ]
+            is_public = "all" in restore_values
+        except Exception as error:
+            snap_errors.append({"operation": "describe_db_snapshot_attributes", **_error(error)})
+        snapshots.append({
+            "id": snap_id,
+            "db_instance_id": snap.get("DBInstanceIdentifier", ""),
+            "engine": snap.get("Engine", ""),
+            "status": snap.get("Status", ""),
+            "encrypted": snap.get("Encrypted") if isinstance(snap.get("Encrypted"), bool) else None,
+            "is_public": is_public,
+            "errors": snap_errors,
+            "coverage": "partial" if snap_errors else "complete",
+        })
+        errors.extend({"resource_id": snap_id, **error} for error in snap_errors)
+
+    result = _result("instances", instances, errors, inventory_complete)
+    if snapshots and result["coverage"] == "failed":
+        result["coverage"] = "partial"
+        result["status"] = "partial"
+    result["snapshots"] = snapshots
+    result["snapshot_count"] = len(snapshots)
+    result["snapshots_inventory_complete"] = not snap_list_errors
+    result["scope"] = "RDS DB instances and manual DB snapshots in the selected region. Aurora cluster snapshots are not assessed."
+    return result
+
+
+@_scan("trails")
+def scan_cloudtrail(region: str = "") -> dict:
+    """Inspect CloudTrail trails and multi-region logging status."""
+    client = get_connection(region).client("cloudtrail", region_name=region)
+    errors = []
+    raw_trails = []
+    inventory_complete = True
+    try:
+        response = client.describe_trails(includeShadowTrails=True)
+        trail_list = response.get("trailList") if isinstance(response, dict) else None
+        if not isinstance(trail_list, list):
+            raise ValueError("Invalid CloudTrail describe_trails response")
+        raw_trails = trail_list
+    except Exception as error:
+        inventory_complete = False
+        errors.append({"operation": "describe_trails", **_error(error)})
+
+    trails = []
+    for trail in raw_trails:
+        name = trail.get("Name", "")
+        arn = trail.get("TrailARN", "")
+        is_multi_region = trail.get("IsMultiRegionTrail") if isinstance(trail.get("IsMultiRegionTrail"), bool) else None
+        log_validation = trail.get("LogFileValidationEnabled") if isinstance(trail.get("LogFileValidationEnabled"), bool) else None
+        is_logging = None
+        trail_errors = []
+        try:
+            status_resp = client.get_trail_status(Name=arn or name)
+            logging_val = status_resp.get("IsLogging") if isinstance(status_resp, dict) else None
+            if not isinstance(logging_val, bool):
+                raise ValueError("Invalid CloudTrail get_trail_status response")
+            is_logging = logging_val
+        except Exception as error:
+            trail_errors.append({"operation": "get_trail_status", **_error(error)})
+        trails.append({
+            "name": name,
+            "arn": arn,
+            "home_region": trail.get("HomeRegion", ""),
+            "s3_bucket": trail.get("S3BucketName", ""),
+            "is_multi_region": is_multi_region,
+            "is_logging": is_logging,
+            "log_file_validation_enabled": log_validation,
+            "errors": trail_errors,
+            "coverage": "partial" if trail_errors else "complete",
+        })
+        errors.extend({"resource_id": name or arn or "unknown", **error} for error in trail_errors)
+
+    if any(t["is_multi_region"] is True and t["is_logging"] is True for t in trails):
+        has_active_multi_region = True
+    elif not inventory_complete or any(
+        t["is_multi_region"] is None or (t["is_multi_region"] is True and t["is_logging"] is None)
+        for t in trails
+    ):
+        has_active_multi_region = None
+    else:
+        has_active_multi_region = False
+
+    result = _result("trails", trails, errors, inventory_complete)
+    result["has_active_multi_region_trail"] = has_active_multi_region
+    result["scope"] = "CloudTrail trails visible in the selected region (including shadow trails). Event selectors and organization trails are not assessed."
+    return result
 
 
 def scan_existing_infra_for_context(region: str = "") -> str:

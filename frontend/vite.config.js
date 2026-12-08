@@ -30,6 +30,7 @@ export default defineConfig({
   server: {
     proxy: {
       '/jobs':      backend,
+      '/findings':  backend,
       '/reports':   backend,
       '/mcp':       backend,
       '/auth':      backend,

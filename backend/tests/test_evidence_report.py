@@ -80,6 +80,9 @@ def env(environment, monkeypatch, operator_pw_hash):
                 "describe_security_groups": {"SecurityGroups": [deepcopy(group)]},
                 "describe_vpcs": {"Vpcs": []},
                 "describe_subnets": {"Subnets": []},
+                "describe_volumes": {"Volumes": []},
+                "describe_db_instances": {"DBInstances": []},
+                "describe_db_snapshots": {"DBSnapshots": []},
                 "list_mfa_devices": {"MFADevices": [{"SerialNumber": "arn:aws:iam::111111111111:mfa/finance-admin"}]},
                 "list_attached_user_policies": {"AttachedPolicies": []},
                 "list_user_policies": {"PolicyNames": []},
@@ -103,6 +106,22 @@ def env(environment, monkeypatch, operator_pw_hash):
     }
     sdk.get_bucket_acl.return_value = {"Grants": []}
     sdk.get_bucket_policy_status.return_value = {"PolicyStatus": {"IsPublic": False}}
+    sdk.get_account_password_policy.return_value = {"PasswordPolicy": {
+        "MinimumPasswordLength": 14,
+        "RequireSymbols": True,
+        "RequireNumbers": True,
+        "RequireUppercaseCharacters": True,
+        "RequireLowercaseCharacters": True,
+    }}
+    sdk.get_account_summary.return_value = {"SummaryMap": {"AccountMFAEnabled": 1}}
+    sdk.describe_trails.return_value = {"trailList": [{
+        "Name": "org-trail",
+        "TrailARN": "arn:aws:cloudtrail:eu-west-1:111111111111:trail/org-trail",
+        "IsMultiRegionTrail": True,
+        "LogFileValidationEnabled": True,
+        "HomeRegion": REGION,
+    }]}
+    sdk.get_trail_status.return_value = {"IsLogging": True}
     sdk.describe_security_groups.side_effect = lambda **_: {"SecurityGroups": [deepcopy(group)]}
 
     def revoke(GroupId, IpPermissions):

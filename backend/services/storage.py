@@ -54,9 +54,9 @@ class ExecutionStore:
             with self._connection() as connection:
                 os.chmod(self.path, 0o600)
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1, 2, 3, 4, 5):
+                if version not in (0, 1, 2, 3, 4, 5, 6):
                     raise RuntimeError("Unsupported application database schema")
-                if version in (1, 2, 3, 4):
+                if version in (1, 2, 3, 4, 5):
                     backups = self.data_dir / "backups"
                     backups.mkdir(exist_ok=True, mode=0o700)
                     backup = backups / f"schema-v{version}-{uuid.uuid4().hex}.sqlite3"
@@ -90,6 +90,21 @@ class ExecutionStore:
                 connection.execute("CREATE TABLE IF NOT EXISTS jobs (job_id TEXT PRIMARY KEY, status TEXT NOT NULL, owner TEXT, lease_until REAL, payload TEXT NOT NULL)")
                 connection.execute("CREATE TABLE IF NOT EXISTS job_requests (request_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, job_id TEXT NOT NULL)")
                 connection.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, lease_until)")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS finding_states ("
+                    "finding_id TEXT PRIMARY KEY, "
+                    "account_id TEXT NOT NULL DEFAULT '', "
+                    "region TEXT NOT NULL DEFAULT '', "
+                    "rule TEXT NOT NULL DEFAULT '', "
+                    "resource_id TEXT NOT NULL DEFAULT '', "
+                    "state TEXT NOT NULL, "
+                    "reason TEXT NOT NULL, "
+                    "actor TEXT NOT NULL DEFAULT '', "
+                    "created_at TEXT NOT NULL, "
+                    "updated_at TEXT NOT NULL, "
+                    "expires_at TEXT)"
+                )
+                connection.execute("CREATE INDEX IF NOT EXISTS finding_states_state ON finding_states(state, expires_at)")
                 if version in (1, 2, 3, 4):
                     import time
                     for (payload,) in connection.execute('SELECT payload FROM executions').fetchall():
@@ -107,7 +122,7 @@ class ExecutionStore:
                         if entry['status'] == 'applying':
                             entry['status'] = 'uncertain'
                         connection.execute('UPDATE executions SET payload=? WHERE execution_id=?', (json.dumps(entry), entry['execution_id']))
-                connection.execute("PRAGMA user_version = 5")
+                connection.execute("PRAGMA user_version = 6")
                 if not connection.execute(
                     "SELECT 1 FROM metadata WHERE key = 'legacy_history_imported'"
                 ).fetchone():
@@ -348,6 +363,7 @@ class ExecutionStore:
             "title": finding.get("title"),
             "resource_type": finding.get("resource_type"),
             "resource_id": finding.get("resource_id"),
+            "lifecycle_state": finding.get("lifecycle_state", "active"),
             "metadata": safe_meta,
         }
 
@@ -356,7 +372,8 @@ class ExecutionStore:
         self.initialize()
         scan_id = "scan_" + uuid.uuid4().hex
         from services.scan_coverage import assessment
-        assessed = assessment(services)
+        finding_states = self.active_finding_states_map()
+        assessed = assessment({**services, "aws_identity": identity}, finding_states=finding_states)
         findings = [self._sanitize_finding(item) for item in assessed["findings"]]
         recorded_at = datetime.now(timezone.utc).isoformat()
         record = {
@@ -367,6 +384,8 @@ class ExecutionStore:
             "service_statuses": {name: data.get("status", "error") for name, data in services.items()},
             "findings": findings,
             "total_findings": len(findings),
+            "active_findings_count": assessed["active_findings_count"],
+            "suppressed_findings_count": assessed["suppressed_findings_count"],
             "severity_counts": assessed["severity_counts"],
             "health_score": assessed["health_score"],
         }
@@ -464,6 +483,172 @@ class ExecutionStore:
         with self._connection() as connection:
             connection.execute("DELETE FROM login_attempts WHERE source = ?", (source,))
             connection.commit()
+
+    @staticmethod
+    def _normalize_utc(value: str | None) -> datetime | None:
+        if not isinstance(value, str) or not value.strip():
+            return None
+        raw = value.strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+
+    @classmethod
+    def _finding_state_row_to_dict(cls, row, now_dt: datetime) -> dict:
+        expires_at = row[10]
+        is_expired = False
+        if expires_at:
+            try:
+                exp_dt = cls._normalize_utc(expires_at)
+                is_expired = exp_dt is not None and exp_dt <= now_dt
+            except ValueError:
+                is_expired = True
+        return {
+            "finding_id": row[0],
+            "account_id": row[1],
+            "region": row[2],
+            "rule": row[3],
+            "resource_id": row[4],
+            "state": row[5],
+            "reason": row[6],
+            "actor": row[7],
+            "created_at": row[8],
+            "updated_at": row[9],
+            "expires_at": expires_at,
+            "is_expired": is_expired,
+        }
+
+    def set_finding_state(
+        self,
+        finding_id: str,
+        state: str,
+        reason: str = "",
+        *,
+        actor: str = "",
+        account_id: str = "",
+        region: str = "",
+        rule: str = "",
+        resource_id: str = "",
+        expires_at: str | None = None,
+        now: datetime | None = None,
+    ) -> dict:
+        fid = (finding_id or "").strip() if isinstance(finding_id, str) else ""
+        if not fid or len(fid) > 128:
+            raise ValueError("finding_id must be a non-empty string up to 128 characters")
+        norm_state = (state or "").strip().lower() if isinstance(state, str) else ""
+        if norm_state == "active":
+            cleared = self.clear_finding_state(fid)
+            return {"finding_id": fid, "state": "active", "cleared": cleared}
+        if norm_state not in ("acknowledged", "suppressed"):
+            raise ValueError("state must be 'active', 'acknowledged', or 'suppressed'")
+        clean_reason = (reason or "").strip() if isinstance(reason, str) else ""
+        if not clean_reason or len(clean_reason) > 1000:
+            raise ValueError("reason is required (1-1000 characters) when acknowledging or suppressing a finding")
+
+        now_dt = now.astimezone(timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        normalized_expiry = None
+        if expires_at is not None and str(expires_at).strip():
+            try:
+                exp_dt = self._normalize_utc(str(expires_at))
+            except ValueError as exc:
+                raise ValueError("expires_at must be a valid ISO-8601 timestamp") from exc
+            if exp_dt is None or exp_dt <= now_dt:
+                raise ValueError("expires_at must be in the future")
+            normalized_expiry = exp_dt.isoformat()
+
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT created_at, account_id, region, rule, resource_id FROM finding_states WHERE finding_id = ?",
+                (fid,),
+            ).fetchone()
+            created_at = existing[0] if existing else now_iso
+            final_account = (account_id or "").strip() or (existing[1] if existing else "")
+            final_region = (region or "").strip() or (existing[2] if existing else "")
+            final_rule = (rule or "").strip() or (existing[3] if existing else "")
+            final_resource = (resource_id or "").strip() or (existing[4] if existing else "")
+            final_actor = (actor or "").strip()
+            connection.execute(
+                "INSERT INTO finding_states "
+                "(finding_id, account_id, region, rule, resource_id, state, reason, actor, created_at, updated_at, expires_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(finding_id) DO UPDATE SET "
+                "account_id = excluded.account_id, region = excluded.region, rule = excluded.rule, "
+                "resource_id = excluded.resource_id, state = excluded.state, reason = excluded.reason, "
+                "actor = excluded.actor, updated_at = excluded.updated_at, expires_at = excluded.expires_at",
+                (
+                    fid, final_account, final_region, final_rule, final_resource,
+                    norm_state, clean_reason, final_actor, created_at, now_iso, normalized_expiry,
+                ),
+            )
+            row = connection.execute(
+                "SELECT finding_id, account_id, region, rule, resource_id, state, reason, actor, created_at, updated_at, expires_at "
+                "FROM finding_states WHERE finding_id = ?",
+                (fid,),
+            ).fetchone()
+            connection.commit()
+        return self._finding_state_row_to_dict(row, now_dt)
+
+    def clear_finding_state(self, finding_id: str) -> bool:
+        fid = (finding_id or "").strip() if isinstance(finding_id, str) else ""
+        if not fid:
+            raise ValueError("finding_id must be a non-empty string")
+        self.initialize()
+        with self._connection() as connection:
+            cursor = connection.execute("DELETE FROM finding_states WHERE finding_id = ?", (fid,))
+            connection.commit()
+            return cursor.rowcount > 0
+
+    def get_finding_state(self, finding_id: str, *, now: datetime | None = None) -> dict | None:
+        fid = (finding_id or "").strip() if isinstance(finding_id, str) else ""
+        if not fid:
+            return None
+        now_dt = now.astimezone(timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc)
+        self.initialize()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT finding_id, account_id, region, rule, resource_id, state, reason, actor, created_at, updated_at, expires_at "
+                "FROM finding_states WHERE finding_id = ?",
+                (fid,),
+            ).fetchone()
+        return self._finding_state_row_to_dict(row, now_dt) if row else None
+
+    def list_finding_states(
+        self,
+        *,
+        include_expired: bool = False,
+        account_id: str = "",
+        now: datetime | None = None,
+    ) -> list[dict]:
+        now_dt = now.astimezone(timezone.utc) if isinstance(now, datetime) else datetime.now(timezone.utc)
+        self.initialize()
+        with self._connection() as connection:
+            if account_id:
+                rows = connection.execute(
+                    "SELECT finding_id, account_id, region, rule, resource_id, state, reason, actor, created_at, updated_at, expires_at "
+                    "FROM finding_states WHERE account_id = ? ORDER BY updated_at DESC",
+                    (account_id,),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT finding_id, account_id, region, rule, resource_id, state, reason, actor, created_at, updated_at, expires_at "
+                    "FROM finding_states ORDER BY updated_at DESC"
+                ).fetchall()
+        records = [self._finding_state_row_to_dict(row, now_dt) for row in rows]
+        if include_expired:
+            return records
+        return [rec for rec in records if not rec["is_expired"]]
+
+    def active_finding_states_map(self, *, now: datetime | None = None) -> dict[str, dict]:
+        return {
+            rec["finding_id"]: rec
+            for rec in self.list_finding_states(include_expired=False, now=now)
+        }
 
 
 _default_store = None

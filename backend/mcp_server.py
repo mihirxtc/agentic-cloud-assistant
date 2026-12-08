@@ -33,8 +33,11 @@ for handler in fastmcp_logger.handlers[:]:
 fastmcp_logger.propagate = True
 
 from services.aws_scanner import (
+    scan_cloudtrail,
+    scan_ebs,
     scan_ec2,
     scan_iam,
+    scan_rds,
     scan_s3,
     scan_security_groups,
     scan_vpc,
@@ -65,22 +68,30 @@ from services.terraform_service import (
 
 mcp = FastMCP("agentic-cloud-assistant")
 
+from services.action_identity import actor
 from services.aws_connection import aws_operation, get_connection, require_record_connection, require_scan_connection
 from services.jobs import durable, progress, Jobs, public
 from services.aws_cache import cached_context
 from services.storage import get_execution_store
 from services.action_service import propose_terraform, propose_ingress, propose_destroy, decide
 
-_SCAN_SERVICES = ("ec2", "s3", "iam", "security_groups", "vpc")
+_SCAN_SERVICES = ("ec2", "s3", "iam", "security_groups", "vpc", "ebs", "rds", "cloudtrail")
 
 
 def _collect_scan(region=""):
     connection = get_connection(region)
     started_at = datetime.now(timezone.utc).isoformat()
     services = {}
-    for name, scan in (("ec2", lambda: scan_ec2(region=connection.region)), ("s3", scan_s3),
-                       ("iam", scan_iam), ("security_groups", lambda: scan_security_groups(region=connection.region)),
-                       ("vpc", lambda: scan_vpc(region=connection.region))):
+    for name, scan in (
+        ("ec2", lambda: scan_ec2(region=connection.region)),
+        ("s3", scan_s3),
+        ("iam", scan_iam),
+        ("security_groups", lambda: scan_security_groups(region=connection.region)),
+        ("vpc", lambda: scan_vpc(region=connection.region)),
+        ("ebs", lambda: scan_ebs(region=connection.region)),
+        ("rds", lambda: scan_rds(region=connection.region)),
+        ("cloudtrail", lambda: scan_cloudtrail(region=connection.region)),
+    ):
         progress('Scanning ' + name.replace('_', ' '))
         services[name] = scan()
     scan_id = get_execution_store().record_scan(connection.identity, services)
@@ -115,7 +126,7 @@ def health_check() -> dict:
 @aws_operation('region')
 @durable
 def full_aws_scan(region: str = "", expected_account_id: str = "") -> dict:
-    """Run all five AWS service scans and return combined infrastructure data."""
+    """Run all eight AWS service scans and return combined infrastructure data."""
     return _collect_scan(region)
 
 
@@ -169,6 +180,30 @@ def scan_vpc_detail(region: str = "", expected_account_id: str = "") -> dict:
 @mcp.tool()
 @aws_operation('region')
 @durable
+def scan_ebs_volumes(region: str = "", expected_account_id: str = "") -> dict:
+    """Scan all EBS volumes and check encryption-at-rest status."""
+    return scan_ebs(region=region)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def scan_rds_resources(region: str = "", expected_account_id: str = "") -> dict:
+    """Scan RDS DB instances and manual DB snapshots for public exposure."""
+    return scan_rds(region=region)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def scan_cloudtrail_trails(region: str = "", expected_account_id: str = "") -> dict:
+    """Scan CloudTrail trails and check multi-region logging status."""
+    return scan_cloudtrail(region=region)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
 def scan_sg_usage_tool(
     region: str = "",
     expected_account_id: str = "",
@@ -180,8 +215,45 @@ def scan_sg_usage_tool(
 
 @mcp.tool()
 def analyse_security_findings(scan_data: dict) -> dict:
-    """Run 7 built-in security rules against raw AWS scan data."""
-    return assessment(scan_data)
+    """Run 14 built-in security rules against raw AWS scan data."""
+    return assessment(scan_data, finding_states=get_execution_store().active_finding_states_map())
+
+
+@mcp.tool()
+def list_finding_states(include_expired: bool = False, account_id: str = "") -> dict:
+    """List operator acknowledgements and suppressions persisted for findings."""
+    states = get_execution_store().list_finding_states(
+        include_expired=bool(include_expired),
+        account_id=(account_id or "").strip(),
+    )
+    return {"states": states, "count": len(states)}
+
+
+@mcp.tool()
+def set_finding_state(
+    finding_id: str,
+    state: str,
+    reason: str = "",
+    expires_at: str = "",
+    account_id: str = "",
+    region: str = "",
+    rule: str = "",
+    resource_id: str = "",
+) -> dict:
+    """Acknowledge, suppress (with reason and optional ISO-8601 expiry), or reactivate a finding."""
+    current_actor = actor.get()
+    actor_name = current_actor.get("operator", "") if isinstance(current_actor, dict) else ""
+    return get_execution_store().set_finding_state(
+        finding_id=finding_id,
+        state=state,
+        reason=reason,
+        actor=actor_name,
+        account_id=account_id,
+        region=region,
+        rule=rule,
+        resource_id=resource_id,
+        expires_at=expires_at or None,
+    )
 
 
 @mcp.tool()
@@ -198,13 +270,14 @@ async def run_security_analysis_with_summary(
     scan_data = _collect_scan(region)
 
     progress('Assessing scan coverage and findings')
-    result = assessment(scan_data)
+    result = assessment(scan_data, finding_states=get_execution_store().active_finding_states_map())
     # Coverage and no-finding wording are deterministic, not delegated to a model.
-    if result["status"] == "complete" and result["findings"]:
+    unsuppressed = [f for f in result["findings"] if f.get("lifecycle_state") != "suppressed"]
+    if result["status"] == "complete" and unsuppressed:
         summary_prompt = (
             "Summarise these built-in AWS security findings. Stay within this limited "
             "scope; do not claim the account is secure or all resources were audited.\n"
-            + json.dumps(result["findings"])
+            + json.dumps(unsuppressed)
         )
         try:
             progress("Generating findings summary")
@@ -555,10 +628,10 @@ async def agent_run(
     scan_data = _collect_scan(region)
 
     progress('Assessing scan coverage and findings')
-    result = assessment(scan_data)
+    result = assessment(scan_data, finding_states=get_execution_store().active_finding_states_map())
     if result["status"] != "complete":
         return {**result, "message": result["llm_summary"] + " Remediation was not started."}
-    findings = result["findings"]
+    findings = [f for f in result["findings"] if f.get("lifecycle_state") != "suppressed"]
     if not findings:
         return {**result, "status": "no_issues", "message": result["llm_summary"]}
 
@@ -836,7 +909,7 @@ def aws_findings_resource(region: str) -> dict:
     Example:     aws://findings/us-east-1
     """
     scan_data = _collect_scan(region)
-    return {**assessment(scan_data), "region": region}
+    return {**assessment(scan_data, finding_states=get_execution_store().active_finding_states_map()), "region": region}
 
 
 @mcp.resource("aws://cost-summary/{region}")
