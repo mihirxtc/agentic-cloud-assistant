@@ -87,6 +87,9 @@ def _complete_scan_with_finding():
         "iam": {"status": "ok", "users": [], "user_count": 0},
         "security_groups": {"status": "ok", "security_groups": [], "count": 0},
         "vpc": {"status": "ok", "vpcs": [], "count": 0},
+        "ebs": {"status": "ok", "volumes": [], "count": 0},
+        "rds": {"status": "ok", "instances": [], "snapshots": [], "count": 0},
+        "cloudtrail": {"status": "ok", "trails": [], "count": 0},
     }
 
 

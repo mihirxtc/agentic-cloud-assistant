@@ -36,11 +36,21 @@ def fake_terraform(*args, **kwargs):
 def verified(environment, monkeypatch):
     server, _, store, _ = environment
     value = connection()
-    clients = {name: Mock() for name in ('ec2', 's3', 's3control', 'iam', 'ce')}
+    clients = {name: Mock() for name in ('ec2', 's3', 's3control', 'iam', 'ce', 'rds', 'cloudtrail')}
     value.session.client.side_effect = lambda service, **kwargs: clients[service]
-    for name in ('ec2', 's3', 'iam'):
+    for name in ('ec2', 's3', 'iam', 'rds'):
         clients[name].get_paginator.return_value.paginate.return_value = []
     clients['s3control'].get_public_access_block.return_value = {'PublicAccessBlockConfiguration': {}}
+    clients['iam'].get_account_password_policy.return_value = {'PasswordPolicy': {
+        'MinimumPasswordLength': 14, 'RequireSymbols': True, 'RequireNumbers': True,
+        'RequireUppercaseCharacters': True, 'RequireLowercaseCharacters': True,
+    }}
+    clients['iam'].get_account_summary.return_value = {'SummaryMap': {'AccountMFAEnabled': 1}}
+    clients['cloudtrail'].describe_trails.return_value = {'trailList': [{
+        'Name': 'org-trail', 'TrailARN': f'arn:aws:cloudtrail:eu-west-1:{ACCOUNT}:trail/org-trail',
+        'IsMultiRegionTrail': True, 'LogFileValidationEnabled': True, 'HomeRegion': 'eu-west-1',
+    }]}
+    clients['cloudtrail'].get_trail_status.return_value = {'IsLogging': True}
     clients['ce'].get_cost_and_usage.return_value = {'ResultsByTime': []}
     clients['ec2'].describe_security_groups.return_value = {'SecurityGroups': [{
         'GroupId': 'sg-test', 'IpPermissions': [{'IpProtocol': 'tcp', 'FromPort': 22, 'ToPort': 22,

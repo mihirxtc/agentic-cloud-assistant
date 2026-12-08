@@ -23,6 +23,17 @@ class LoginInput(BaseModel):
     password: str = Field(min_length=1, max_length=1024)
 
 
+class FindingStateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    state: str = Field(min_length=1, max_length=32)
+    reason: str = Field(default="", max_length=1000)
+    expires_at: str | None = Field(default=None, max_length=64)
+    account_id: str = Field(default="", max_length=32)
+    region: str = Field(default="", max_length=64)
+    rule: str = Field(default="", max_length=128)
+    resource_id: str = Field(default="", max_length=256)
+
+
 def create_app():
     import mcp_server as server
 
@@ -186,6 +197,41 @@ def create_app():
     def list_jobs(limit: int = 50):
         from services.jobs import Jobs
         return {'jobs': Jobs(store).list(limit)}
+
+    @app.get('/findings/states', tags=['Security'], summary='List persisted finding acknowledgements and suppressions')
+    def get_finding_states(include_expired: bool = False, account_id: str = ''):
+        states = store.list_finding_states(
+            include_expired=bool(include_expired),
+            account_id=(account_id or '').strip(),
+        )
+        return {'states': states, 'count': len(states)}
+
+    @app.post('/findings/{finding_id}/state', tags=['Security'], summary='Acknowledge, suppress, or reactivate a finding')
+    def update_finding_state(finding_id: str, body: FindingStateInput, request: Request):
+        identity = getattr(request.state, 'identity', None) or {}
+        operator_name = identity.get('operator', '') if isinstance(identity, dict) else ''
+        try:
+            return store.set_finding_state(
+                finding_id=finding_id,
+                state=body.state,
+                reason=body.reason,
+                actor=operator_name,
+                account_id=body.account_id,
+                region=body.region,
+                rule=body.rule,
+                resource_id=body.resource_id,
+                expires_at=body.expires_at,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+
+    @app.delete('/findings/{finding_id}/state', tags=['Security'], summary='Clear a finding acknowledgement or suppression')
+    def delete_finding_state(finding_id: str):
+        try:
+            cleared = store.clear_finding_state(finding_id)
+            return {'finding_id': finding_id, 'state': 'active', 'cleared': cleared}
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
 
     @app.get('/jobs/{job_id}', tags=['Jobs'])
     def get_job(job_id: str):

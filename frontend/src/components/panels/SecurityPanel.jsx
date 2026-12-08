@@ -1,6 +1,7 @@
 import { useState, useMemo, Fragment } from 'react'
 import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer } from 'recharts'
 import { CHART_COLORS } from '../../utils/constants'
+import { buildExpiryTimestamp } from '../../api/findings'
 import DarkTooltip from '../ui/DarkTooltip'
 
 import ActionReview from '../ui/ActionReview'
@@ -8,46 +9,105 @@ import ScanCoverage from '../ui/ScanCoverage'
 
 const DIRECT_FIX_RULES = new Set(['SSH_PORT_OPEN', 'RDP_PORT_OPEN'])
 
-export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFix }) {
-  const [proposal, setProposal] = useState(null)
-  const [open,            setOpen]            = useState(null)
-  const [directFixStatus, setDirectFixStatus] = useState({})
+const EXPIRY_OPTIONS = [
+  { label: 'No expiry', value: '' },
+  { label: '7 days', value: '7' },
+  { label: '30 days', value: '30' },
+  { label: '90 days', value: '90' },
+]
 
-  const counts = useMemo(() => {
-    if (!data) return null
+export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFix, onUpdateFindingState }) {
+  const [proposal, setProposal] = useState(null)
+  const [open, setOpen] = useState(null)
+  const [directFixStatus, setDirectFixStatus] = useState({})
+  const [showSuppressed, setShowSuppressed] = useState(false)
+  const [stateForm, setStateForm] = useState(null) // { findingId, mode: 'acknowledged'|'suppressed', reason, expiryDays }
+  const [stateSaving, setStateSaving] = useState({})
+
+  const { counts, suppressedCount, activeCount } = useMemo(() => {
+    if (!data) return { counts: null, suppressedCount: 0, activeCount: 0 }
+    const all = data.findings || []
+    const active = all.filter((f) => f.lifecycle_state !== 'suppressed')
     const c = { HIGH: 0, MEDIUM: 0, LOW: 0 }
-    for (const f of data.findings || []) c[f.severity] = (c[f.severity] || 0) + 1
-    return c
+    for (const f of active) c[f.severity] = (c[f.severity] || 0) + 1
+    return { counts: c, suppressedCount: all.length - active.length, activeCount: active.length }
   }, [data])
 
   const handleDirectFix = async (f) => {
-    setDirectFixStatus(s => ({ ...s, [f.finding_id]: 'fixing' }))
+    setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'fixing' }))
     try {
       setProposal(await onDirectFix(f))
-      setDirectFixStatus(s => ({ ...s, [f.finding_id]: 'review' }))
+      setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'review' }))
     } catch (e) {
-      setDirectFixStatus(s => ({ ...s, [f.finding_id]: 'error:' + e.message }))
+      setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'error:' + e.message }))
+    }
+  }
+
+  const handleSaveLifecycle = async (finding) => {
+    if (!stateForm || !onUpdateFindingState) return
+    const reason = stateForm.reason.trim()
+    if (!reason) return
+    setStateSaving((s) => ({ ...s, [finding.finding_id]: true }))
+    try {
+      const expiresAt = stateForm.expiryDays ? buildExpiryTimestamp(stateForm.expiryDays) : null
+      await onUpdateFindingState(finding, {
+        state: stateForm.mode,
+        reason,
+        expiresAt,
+      })
+      setStateForm(null)
+    } finally {
+      setStateSaving((s) => ({ ...s, [finding.finding_id]: false }))
+    }
+  }
+
+  const handleRestoreActive = async (finding) => {
+    if (!onUpdateFindingState) return
+    setStateSaving((s) => ({ ...s, [finding.finding_id]: true }))
+    try {
+      await onUpdateFindingState(finding, { state: 'active' })
+      if (stateForm?.findingId === finding.finding_id) setStateForm(null)
+    } finally {
+      setStateSaving((s) => ({ ...s, [finding.finding_id]: false }))
     }
   }
 
   const pieData = counts ? [
-    { name: 'HIGH',   value: counts.HIGH,   color: CHART_COLORS.error },
+    { name: 'HIGH', value: counts.HIGH, color: CHART_COLORS.error },
     { name: 'MEDIUM', value: counts.MEDIUM, color: CHART_COLORS.warning },
-    { name: 'LOW',    value: counts.LOW,    color: CHART_COLORS.muted },
+    { name: 'LOW', value: counts.LOW, color: CHART_COLORS.muted },
   ] : []
 
-  const sorted = data
-    ? [...(data.findings || [])].sort((a, b) =>
-        ['HIGH','MEDIUM','LOW'].indexOf(a.severity) - ['HIGH','MEDIUM','LOW'].indexOf(b.severity))
-    : []
+  const sorted = useMemo(() => {
+    if (!data) return []
+    const visible = showSuppressed
+      ? (data.findings || [])
+      : (data.findings || []).filter((f) => f.lifecycle_state !== 'suppressed')
+    return [...visible].sort((a, b) => {
+      const suppDiff = Number(a.lifecycle_state === 'suppressed') - Number(b.lifecycle_state === 'suppressed')
+      if (suppDiff !== 0) return suppDiff
+      return ['HIGH', 'MEDIUM', 'LOW'].indexOf(a.severity) - ['HIGH', 'MEDIUM', 'LOW'].indexOf(b.severity)
+    })
+  }, [data, showSuppressed])
 
   return (
     <section className="aca-panel" style={{ gridColumn: 'span 7' }}>
       <div className="aca-panel-hd">
         <span className="aca-panel-title">Security</span>
-        <button className="aca-btn-primary" onClick={onScan} disabled={loading}>
-          {loading ? 'Running…' : data ? 'Rescan' : 'Run Scan'}
-        </button>
+        <div className="aca-row" style={{ gap: 8 }}>
+          {suppressedCount > 0 && (
+            <button
+              className="aca-btn-ghost small"
+              type="button"
+              onClick={() => setShowSuppressed((v) => !v)}
+            >
+              {showSuppressed ? `Hide suppressed (${suppressedCount})` : `Show suppressed (${suppressedCount})`}
+            </button>
+          )}
+          <button className="aca-btn-primary" onClick={onScan} disabled={loading}>
+            {loading ? 'Running…' : data ? 'Rescan' : 'Run Scan'}
+          </button>
+        </div>
       </div>
       <div className="aca-panel-body">
         {!data && !loading && <div className="aca-empty">Run a scan to surface security findings</div>}
@@ -55,7 +115,7 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
         {data && !loading && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr 160px', gap: 10, alignItems: 'stretch' }}>
-              {[['HIGH','high',counts.HIGH],['MEDIUM','medium',counts.MEDIUM],['LOW','low',counts.LOW]].map(([label, cls, n]) => (
+              {[['HIGH', 'high', counts.HIGH], ['MEDIUM', 'medium', counts.MEDIUM], ['LOW', 'low', counts.LOW]].map(([label, cls, n]) => (
                 <div key={label} className="aca-tile" style={{ padding: '12px 14px' }}>
                   <div className="aca-tile-value mono" style={{
                     fontSize: 24,
@@ -77,9 +137,9 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
                   position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
                   alignItems: 'center', justifyContent: 'center', pointerEvents: 'none',
                 }}>
-                  <div className="mono" style={{ fontSize: 20, color: 'var(--text-primary)' }}>{data.findings?.length ?? 0}</div>
+                  <div className="mono" style={{ fontSize: 20, color: 'var(--text-primary)' }}>{activeCount}</div>
                   <div style={{ fontSize: 9, letterSpacing: '0.08em', textTransform: 'uppercase', color: 'var(--text-muted)' }}>
-                    findings
+                    {suppressedCount > 0 ? 'active' : 'findings'}
                   </div>
                 </div>
               </div>
@@ -92,12 +152,29 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {sorted.map((f) => {
                 const isOpen = open === f.finding_id
+                const lifecycle = f.lifecycle_state || 'active'
+                const isSuppressed = lifecycle === 'suppressed'
+                const isAcknowledged = lifecycle === 'acknowledged'
+                const editingThis = stateForm?.findingId === f.finding_id
+                const saving = Boolean(stateSaving[f.finding_id])
+
                 return (
-                  <div key={f.finding_id} className="aca-finding" data-open={isOpen}>
+                  <div
+                    key={f.finding_id}
+                    className="aca-finding"
+                    data-open={isOpen}
+                    style={isSuppressed ? { opacity: 0.72 } : undefined}
+                  >
                     <div className="aca-row" style={{ justifyContent: 'space-between', cursor: 'pointer' }}
                       onClick={() => setOpen(isOpen ? null : f.finding_id)}>
                       <div className="aca-row" style={{ gap: 10, minWidth: 0, flex: 1 }}>
                         <span className={'aca-badge ' + f.severity.toLowerCase()}>{f.severity}</span>
+                        {isAcknowledged && (
+                          <span className="aca-badge low" style={{ fontSize: 10 }}>ACKNOWLEDGED</span>
+                        )}
+                        {isSuppressed && (
+                          <span className="aca-badge low" style={{ fontSize: 10 }}>SUPPRESSED</span>
+                        )}
                         <span style={{ color: 'var(--text-primary)', fontSize: 13 }}>{f.title}</span>
                         <span className="mono" style={{
                           color: 'var(--text-muted)', fontSize: 11,
@@ -111,6 +188,14 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
                     </div>
                     {isOpen && (
                       <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
+                        {f.state_detail && (
+                          <div className="aca-summary" style={{ margin: 0, fontSize: 12 }}>
+                            <strong>{lifecycle === 'suppressed' ? 'Suppressed' : 'Acknowledged'}</strong>
+                            {f.state_detail.actor ? ` by ${f.state_detail.actor}` : ''}
+                            {f.state_detail.expires_at ? ` · expires ${f.state_detail.expires_at.slice(0, 10)}` : ' · no expiry'}
+                            {f.state_detail.reason ? ` — ${f.state_detail.reason}` : ''}
+                          </div>
+                        )}
                         <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: 12, lineHeight: 1.55 }}>
                           {f.description}
                         </p>
@@ -122,10 +207,11 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
                           {f.recommendation}
                         </p>
                         <dl className="aca-kv">
+                          <dt>Finding ID</dt><dd className="mono">{f.finding_id}</dd>
                           <dt>Resource</dt><dd>{f.resource_type}</dd>
                           <dt>Rule</dt><dd>{f.rule}</dd>
                           {Object.entries(f.metadata || {}).map(([k, v]) => (
-                            <Fragment key={k}><dt>{k}</dt><dd>{String(v)}</dd></Fragment>
+                            <Fragment key={k}><dt>{k}</dt><dd>{Array.isArray(v) ? v.join(', ') : String(v)}</dd></Fragment>
                           ))}
                         </dl>
                         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
@@ -154,7 +240,91 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
                           <button className="aca-btn-ghost small" onClick={() => onFix(f)}>
                             Fix with Terraform →
                           </button>
+                          {onUpdateFindingState && (
+                            <>
+                              {lifecycle === 'active' ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="aca-btn-ghost small"
+                                    disabled={saving}
+                                    onClick={() => setStateForm({ findingId: f.finding_id, mode: 'acknowledged', reason: '', expiryDays: '' })}
+                                  >
+                                    Acknowledge
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="aca-btn-ghost small"
+                                    disabled={saving}
+                                    onClick={() => setStateForm({ findingId: f.finding_id, mode: 'suppressed', reason: '', expiryDays: '30' })}
+                                  >
+                                    Suppress
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="aca-btn-ghost small"
+                                  disabled={saving}
+                                  onClick={() => handleRestoreActive(f)}
+                                >
+                                  {saving ? 'Updating…' : 'Restore to Active'}
+                                </button>
+                              )}
+                            </>
+                          )}
                         </div>
+                        {editingThis && (
+                          <div style={{
+                            display: 'flex', flexDirection: 'column', gap: 8,
+                            padding: 10, borderRadius: 6, border: '1px solid var(--border)',
+                            background: 'var(--surface-2, rgba(255,255,255,0.03))',
+                          }}>
+                            <div style={{ fontSize: 12, color: 'var(--text-primary)' }}>
+                              {stateForm.mode === 'suppressed' ? 'Suppress finding' : 'Acknowledge finding'} (reason required)
+                            </div>
+                            <input
+                              type="text"
+                              className="aca-input"
+                              placeholder="Reason (e.g., Accepted risk for sandbox bucket until migration)"
+                              value={stateForm.reason}
+                              maxLength={1000}
+                              onChange={(e) => setStateForm((prev) => ({ ...prev, reason: e.target.value }))}
+                            />
+                            <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <label style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                                Expiry:{' '}
+                                <select
+                                  className="aca-input"
+                                  style={{ width: 'auto', display: 'inline-block', padding: '4px 8px' }}
+                                  value={stateForm.expiryDays}
+                                  onChange={(e) => setStateForm((prev) => ({ ...prev, expiryDays: e.target.value }))}
+                                >
+                                  {EXPIRY_OPTIONS.map((opt) => (
+                                    <option key={opt.label} value={opt.value}>{opt.label}</option>
+                                  ))}
+                                </select>
+                              </label>
+                              <button
+                                type="button"
+                                className="aca-btn-primary"
+                                style={{ fontSize: 12, padding: '4px 10px' }}
+                                disabled={saving || !stateForm.reason.trim()}
+                                onClick={() => handleSaveLifecycle(f)}
+                              >
+                                {saving ? 'Saving…' : 'Save'}
+                              </button>
+                              <button
+                                type="button"
+                                className="aca-btn-ghost small"
+                                disabled={saving}
+                                onClick={() => setStateForm(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

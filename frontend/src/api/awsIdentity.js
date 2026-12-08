@@ -2,7 +2,8 @@ import { authFetch } from './session.js'
 
 const regionParameters = {
   full_aws_scan: 'region', scan_ec2_instances: 'region', scan_s3_buckets: 'region', scan_iam_users: 'region',
-  scan_security_groups_detail: 'region', scan_vpc_detail: 'region', scan_sg_usage_tool: 'region',
+  scan_security_groups_detail: 'region', scan_vpc_detail: 'region', scan_ebs_volumes: 'region',
+  scan_rds_resources: 'region', scan_cloudtrail_trails: 'region', scan_sg_usage_tool: 'region',
   run_security_analysis_with_summary: 'region', estimate_costs: 'region', get_cost_with_summary: 'region',
   generate_terraform_hcl: 'region', generate_terraform_from_request: 'aws_region',
   run_terraform_plan_mcp: 'aws_region', run_terraform_apply_mcp: 'aws_region', aws_chat: 'region',

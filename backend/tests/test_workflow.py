@@ -56,12 +56,25 @@ def workflow(environment, monkeypatch, workflow_password):
                 'describe_security_groups': {'SecurityGroups': [deepcopy(group)]},
                 'describe_vpcs': {'Vpcs': []},
                 'describe_subnets': {'Subnets': []},
+                'describe_volumes': {'Volumes': []},
+                'describe_db_instances': {'DBInstances': []},
+                'describe_db_snapshots': {'DBSnapshots': []},
             }
             return iter([values[operation]])
         return SimpleNamespace(paginate=pages)
 
     sdk.get_paginator.side_effect = paginate
     sdk.get_public_access_block.return_value = {'PublicAccessBlockConfiguration': {}}
+    sdk.get_account_password_policy.return_value = {'PasswordPolicy': {
+        'MinimumPasswordLength': 14, 'RequireSymbols': True, 'RequireNumbers': True,
+        'RequireUppercaseCharacters': True, 'RequireLowercaseCharacters': True,
+    }}
+    sdk.get_account_summary.return_value = {'SummaryMap': {'AccountMFAEnabled': 1}}
+    sdk.describe_trails.return_value = {'trailList': [{
+        'Name': 'org-trail', 'TrailARN': 'arn:aws:cloudtrail:eu-west-1:111111111111:trail/org-trail',
+        'IsMultiRegionTrail': True, 'LogFileValidationEnabled': True, 'HomeRegion': REGION,
+    }]}
+    sdk.get_trail_status.return_value = {'IsLogging': True}
     sdk.describe_security_groups.side_effect = lambda **_: {'SecurityGroups': [deepcopy(group)]}
 
     def revoke(GroupId, IpPermissions):
