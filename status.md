@@ -2,6 +2,40 @@
 
 Updated: **9 December 2026** (UTC).
 
+## Deterministic remediation playbooks & target-specific post-fix verification (Phase 3.2) — 9 December 2026
+
+Completed Phase 3.2 on branch `phase-3-2-remediation-playbooks-and-verification` (from `main` `95d2a51`),
+adding deterministic policy-validated remediation templates, execution-to-finding linkage,
+and targeted single-resource post-fix verification while keeping all Step 6–8 safety
+guardrails intact:
+
+- **Deterministic remediation playbooks (`backend/services/remediation_playbooks.py`, `backend/services/action_service.py`, `backend/services/reconciliation.py`):**
+  - Added 5 deterministic, LLM-free playbooks validated against `runner/policy.py`:
+    - `sg_revoke_public_ingress` (direct AWS API `sg_revoke` for `SSH_PORT_OPEN`, `RDP_PORT_OPEN`, `UNRESTRICTED_ALL_TRAFFIC`)
+    - `sg_restrict_to_admin_cidrs` (direct AWS API `sg_restrict` revoking `0.0.0.0/0` / `::/0` on SSH/RDP and authorizing validated non-public CIDRs checked against server `resource_policy.admin_cidrs`, with both revoke and authorize payloads sealed into `approval_digest`, shared SG target lock, pre-mutation drift invalidation, and `reconciliation.inspect_action` support)
+    - `s3_harden_bucket` (policy-compliant Terraform HCL enforcing all 4 S3 Public Access Block flags, AES256 encryption, and versioning while respecting `resource_policy.authorized_targets.aws_s3_bucket`)
+    - `vpc_create_private_network` (RFC1918 private VPC + two private subnets with `map_public_ip_on_launch = false`)
+    - `sg_create_restricted_terraform` (policy-compliant replacement security group restricted to approved `admin_cidrs`)
+  - Linked `finding_id`, `resource_id`, `resource_type`, `rule`, and `playbook_id` onto Terraform and direct SG proposals without altering existing `seal()` digests for prior action types.
+- **Target-specific post-fix verification (`backend/services/remediation_playbooks.py`, `backend/mcp_server.py`, `backend/docs_generator.py`):**
+  - Added `verify_remediation(execution_id)` (plus `list_remediation_playbooks` and `propose_remediation_playbook` MCP tools), re-inspecting only the remediated target resource across SG, S3, EBS, RDS instance/snapshot, IAM user MFA/stale keys/root MFA/password policy, CloudTrail, and default VPC rules, and reporting `verified_fixed`, `still_vulnerable`, or `verification_incomplete` (refusing to mark uncertain/failed/incomplete/unlinked executions as fixed).
+  - Updated `agent_run` to prefer deterministic playbooks for SG ingress, authorized S3 buckets, and default VPCs before falling back to policy-gated LLM HCL generation, and persisted targeted verification summaries onto execution records.
+- **Frontend UI & account-bound wiring (`frontend/src/api/awsIdentity.js`, `frontend/src/utils/assessment.js`, `frontend/src/components/Dashboard.jsx`, `frontend/src/components/panels/SecurityAgentPanel.jsx`, `frontend/src/components/panels/SecurityPanel.jsx`, `frontend/src/components/panels/ExecutionHistoryPanel.jsx`):**
+  - Bound `propose_remediation_playbook` and `verify_remediation` to verified AWS account/region identity in `awsIdentity.js`.
+  - Added playbook badges, linked `finding_id` display, and primary **Verify Target Resource** (`verify_remediation`) controls in `SecurityAgentPanel`; added deterministic playbook fix buttons (`s3_harden_bucket`, `vpc_create_private_network`, `UNRESTRICTED_ALL_TRAFFIC` direct fix) in `SecurityPanel`; added linked finding metadata, verification status badges, and **Verify Target** buttons in `ExecutionHistoryPanel`.
+- **Verification (9 December 2026):**
+  - **Backend:** `cd backend && ../.venv/bin/python -m pytest -q` passed
+    (**439 passed, 0 skipped** in 146.14s, including 9 new tests in
+    `backend/tests/test_phase3_2_playbooks_and_verification.py`);
+    `python -m compileall -q` passed.
+  - **Scripts & hygiene:** `.venv/bin/python -m unittest discover -s scripts/tests -v`
+    passed (**14/14**); `git diff --check` passed.
+  - **Frontend:** `npm run lint`, `npm test` (**43/43**), and `npm run build`
+    (**0 warnings**, `64.73 kB` main bundle) all passed.
+- **Remaining v1 release gates:**
+  - Live sandbox AWS acceptance (`P0.3`, specification in `docs/sandbox-acceptance.md`).
+  - Clean-host release rehearsal & v1.0.0 tag (`P1.4`, procedure in `docs/release-checklist.md`).
+
 ## Expanded AWS scanners, 14 deterministic rules & finding lifecycle states (Phase 3.1) — 9 December 2026
 
 Completed Phase 3.1 on branch `phase-3-1-scanners-and-finding-lifecycle` (from `main` `9590d69`),

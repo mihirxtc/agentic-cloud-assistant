@@ -91,22 +91,44 @@ export default function Dashboard({ onOpenSettings }) {
     }, 50)
   }
 
-  // Direct AWS API fix for SSH_PORT_OPEN / RDP_PORT_OPEN — no Terraform needed.
-  // Calls ec2.revoke_security_group_ingress() to remove the 0.0.0.0/0 rule.
+  // Direct AWS API fix for public SG ingress findings — no Terraform needed.
   const onDirectFix = useCallback(async (finding) => {
-    const portMap = { SSH_PORT_OPEN: 22, RDP_PORT_OPEN: 3389 }
+    const portMap = { SSH_PORT_OPEN: 22, RDP_PORT_OPEN: 3389, UNRESTRICTED_ALL_TRAFFIC: -1 }
     const port = portMap[finding.rule]
-    if (!port) throw new Error(`No direct fix available for rule ${finding.rule}`)
+    if (port === undefined) throw new Error(`No direct fix available for rule ${finding.rule}`)
     const result = await callTool('revoke_open_ingress_rule', {
       idempotency_key: crypto.randomUUID(),
       sg_id:                 finding.resource_id,
       scan_id:               finding.scan_id,
+      finding_id:            finding.finding_id || '',
+      rule:                  finding.rule || '',
       port,
       region:                keys.region            || 'us-east-1',
     })
     if (result.status !== 'awaiting_approval') throw new Error(result.error || 'No reviewable action was prepared')
     return result
   }, [keys])
+
+  // Deterministic policy-compliant remediation playbook proposal (no LLM HCL generation).
+  const onPlaybookFix = useCallback(async (finding, playbookId, extra = {}) => {
+    const portMap = { SSH_PORT_OPEN: 22, RDP_PORT_OPEN: 3389, UNRESTRICTED_ALL_TRAFFIC: -1 }
+    const args = {
+      playbook_id: playbookId,
+      resource_id: finding.resource_id || '',
+      scan_id: finding.scan_id || '',
+      finding_id: finding.finding_id || '',
+      rule: finding.rule || '',
+      region: keys.region || 'us-east-1',
+      idempotency_key: crypto.randomUUID(),
+      ...extra,
+    }
+    if (args.port === undefined && portMap[finding.rule] !== undefined) {
+      args.port = portMap[finding.rule]
+    }
+    const result = await callTool('propose_remediation_playbook', args)
+    if (result.status !== 'awaiting_approval') throw new Error(result.error || 'No reviewable playbook action was prepared')
+    return result
+  }, [keys.region])
 
   const onUpdateFindingState = useCallback(async (finding, { state, reason = '', expiresAt = null }) => {
     try {
@@ -173,6 +195,7 @@ export default function Dashboard({ onOpenSettings }) {
           onScan={runSecurity}
           onFix={onFix}
           onDirectFix={onDirectFix}
+          onPlaybookFix={onPlaybookFix}
           onUpdateFindingState={onUpdateFindingState}
         />
         </Suspense>

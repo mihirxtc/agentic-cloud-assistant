@@ -4,6 +4,7 @@ import {
   infrastructureInventory,
   isAssessmentComplete,
   inventoryValue,
+  targetedVerificationSummary,
   verificationMessage,
 } from '../src/utils/assessment.js'
 
@@ -47,4 +48,26 @@ test('complete zero-finding rescans do not claim an individual fix is confirmed'
   const message = verificationMessage({ status: 'complete', coverage: { status: 'complete' }, total_findings: 0 })
   assert.match(message, /Review whether the original issue is resolved/)
   assert.doesNotMatch(message, /Fix confirmed/)
+})
+
+test('targetedVerificationSummary maps verified_fixed, still_vulnerable, and verification_incomplete safely', () => {
+  const fixed = targetedVerificationSummary({
+    verification_status: 'verified_fixed',
+    message: 'Verified fixed: SSH_PORT_OPEN is no longer present on sg-123.',
+  })
+  assert.equal(fixed.tone, 'success')
+  assert.equal(fixed.badge, 'VERIFIED FIXED')
+  assert.match(fixed.scope, /Targeted single-resource inspection only/)
+
+  const vuln = targetedVerificationSummary({
+    verification_status: 'still_vulnerable',
+    message: 'Security group sg-123 still triggers SSH_PORT_OPEN.',
+  })
+  assert.equal(vuln.tone, 'error')
+  assert.equal(vuln.badge, 'STILL VULNERABLE')
+
+  const inc = targetedVerificationSummary({ verification_status: 'verification_incomplete' })
+  assert.equal(inc.tone, 'warning')
+  assert.equal(inc.badge, 'VERIFICATION INCOMPLETE')
+  assert.equal(targetedVerificationSummary(null).status, 'verification_incomplete')
 })

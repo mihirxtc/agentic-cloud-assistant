@@ -17,11 +17,13 @@ def inspect_action(execution_id):
     evidence = {'execution_id': execution_id, 'aws_identity': entry['aws_identity'],
                 'approval_digest': entry.get('approval_digest'), 'recoverable': False}
     try:
-        if entry.get('action_type') == 'sg_revoke':
+        if entry.get('action_type') in ('sg_revoke', 'sg_restrict'):
             current = connection.client('ec2', region_name=connection.region).describe_security_groups(GroupIds=[entry['sg_id']])
             # This is evidence for operator review, not proof that an old SDK call has stopped.
+            extra_evidence = {'authorize_permissions': entry.get('authorize_permissions')} if entry.get('action_type') == 'sg_restrict' else {}
             evidence.update(current_permissions=current['SecurityGroups'][0]['IpPermissions'],
                             reviewed_permissions=entry['permissions'],
+                            **extra_evidence,
                             message='Inspect these permissions and stop the original worker before offline recovery. An absent rule alone cannot establish the original call has terminated; the lock is retained.')
         else:
             from services import runner_client

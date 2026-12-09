@@ -73,7 +73,19 @@ from services.aws_connection import aws_operation, get_connection, require_recor
 from services.jobs import durable, progress, Jobs, public
 from services.aws_cache import cached_context
 from services.storage import get_execution_store
-from services.action_service import propose_terraform, propose_ingress, propose_destroy, decide
+from services.action_service import (
+    decide,
+    propose_destroy,
+    propose_ingress,
+    propose_ingress_restrict,
+    propose_terraform,
+)
+from services.remediation_playbooks import (
+    list_playbooks,
+    render_playbook,
+    select_auto_playbook_for_finding,
+    verify_remediation as run_verify_remediation,
+)
 
 _SCAN_SERVICES = ("ec2", "s3", "iam", "security_groups", "vpc", "ebs", "rds", "cloudtrail")
 
@@ -647,15 +659,56 @@ async def agent_run(
     )
     resolved_key = _resolve_key(resolved_model, api_key)
 
-    # Security group open-port issues are fixed by revoking the 0.0.0.0/0 rule
-    # directly via the AWS SDK. Terraform cannot manage rules it did not create,
-    # so generating HCL for these always fails with duplicate-rule errors on retry.
-    SG_REVOKE_RULES = ("SSH_PORT_OPEN", "RDP_PORT_OPEN", "UNRESTRICTED_ALL_TRAFFIC")
-    if issue.get("rule") in SG_REVOKE_RULES:
-        proposal = propose_ingress(issue["resource_id"], issue["metadata"].get("port", -1), scan_data["scan_id"])
-        return {**proposal, "issue": issue, "summary": "Review the exact protocols, ranges and public sources below before approving."}
+    # Prefer deterministic policy-compliant remediation playbooks over LLM HCL generation
+    # when a matching playbook is supported by the server's resource policy.
+    auto_playbook = select_auto_playbook_for_finding(issue)
+    if auto_playbook:
+        pid = auto_playbook["playbook_id"]
+        if pid == "sg_revoke_public_ingress":
+            proposal = propose_ingress(
+                auto_playbook["resource_id"],
+                auto_playbook["port"],
+                scan_data["scan_id"],
+                finding_id=issue["finding_id"],
+                resource_id=issue["resource_id"],
+                resource_type=issue["resource_type"],
+                rule=issue["rule"],
+                playbook_id=pid,
+            )
+            return {
+                **proposal,
+                "issue": issue,
+                "playbook_id": pid,
+                "summary": "Review the exact protocols, ranges and public sources below before approving.",
+            }
+        rendered = render_playbook(
+            pid,
+            resource_id=auto_playbook["resource_id"],
+            region=get_connection().region,
+            identity=get_connection().identity,
+        )
+        progress('Planning deterministic remediation playbook')
+        proposal = await asyncio.to_thread(
+            propose_terraform,
+            rendered["hcl"],
+            rendered["description"],
+            '',
+            scan_data["scan_id"],
+            finding_id=issue["finding_id"],
+            resource_id=issue["resource_id"],
+            resource_type=issue["resource_type"],
+            rule=issue["rule"],
+            playbook_id=pid,
+        )
+        return {
+            **proposal,
+            "issue": issue,
+            "hcl": rendered["hcl"],
+            "playbook_id": pid,
+            "summary": f"Deterministic playbook ({pid}): review the saved Terraform plan before approving.",
+        }
 
-    # All other issue types use the Terraform generate → plan → apply flow.
+    # All other issue types fall back to the LLM Terraform generate → validate → plan flow.
     existing_infra = ""
     try:
         existing_infra = await asyncio.to_thread(scan_existing_infra_for_context, get_connection().region)
@@ -685,8 +738,128 @@ async def agent_run(
         }
 
     progress('Planning proposed remediation')
-    proposal = await asyncio.to_thread(propose_terraform, hcl, fix_request, '', scan_data["scan_id"])
+    proposal = await asyncio.to_thread(
+        propose_terraform,
+        hcl,
+        fix_request,
+        '',
+        scan_data["scan_id"],
+        finding_id=issue["finding_id"],
+        resource_id=issue["resource_id"],
+        resource_type=issue["resource_type"],
+        rule=issue["rule"],
+    )
     return {**proposal, "issue": issue, "hcl": hcl, "summary": "Review the saved Terraform plan before approving."}
+
+
+@mcp.tool()
+def list_remediation_playbooks(rule: str = "") -> dict:
+    """List deterministic, policy-compliant remediation playbooks (no LLM syntax generation)."""
+    playbooks = list_playbooks(rule=rule)
+    return {"playbooks": playbooks, "count": len(playbooks)}
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+async def propose_remediation_playbook(
+    playbook_id: str,
+    resource_id: str = "",
+    scan_id: str = "",
+    finding_id: str = "",
+    rule: str = "",
+    port: int = 0,
+    admin_cidrs: list = None,
+    vpc_id: str = "",
+    cidr_block: str = "",
+    name_prefix: str = "",
+    region: str = "",
+    expected_account_id: str = "",
+    idempotency_key: str = "",
+) -> dict:
+    """Render a deterministic remediation playbook and prepare a digest-bound proposal for review."""
+    connection = get_connection()
+    rendered = render_playbook(
+        playbook_id,
+        resource_id=resource_id,
+        region=connection.region,
+        identity=connection.identity,
+        port=port if port != 0 else None,
+        admin_cidrs=admin_cidrs,
+        vpc_id=vpc_id,
+        cidr_block=cidr_block,
+        name_prefix=name_prefix,
+    )
+    resolved_rule = (rule or rendered.get("rule") or "").strip()
+    resolved_resource = rendered["resource_id"]
+    resolved_type = rendered["resource_type"]
+
+    if rendered["action_type"] == "sg_revoke":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct security group remediation")
+        proposal = propose_ingress(
+            rendered["parameters"]["sg_id"],
+            rendered["parameters"]["port"],
+            scan_id,
+            idempotency_key,
+            finding_id=finding_id,
+            resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    if rendered["action_type"] == "sg_restrict":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct security group remediation")
+        proposal = propose_ingress_restrict(
+            rendered["parameters"]["sg_id"],
+            rendered["parameters"]["port"],
+            scan_id,
+            rendered["parameters"]["admin_cidrs"],
+            idempotency_key,
+            finding_id=finding_id,
+            resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    progress('Planning deterministic remediation playbook')
+    proposal = await asyncio.to_thread(
+        propose_terraform,
+        rendered["hcl"],
+        rendered["description"],
+        idempotency_key,
+        scan_id,
+        finding_id=finding_id,
+        resource_id=resolved_resource,
+        resource_type=resolved_type,
+        rule=resolved_rule,
+        playbook_id=rendered["playbook_id"],
+    )
+    return {
+        **proposal,
+        "playbook_id": rendered["playbook_id"],
+        "mode": rendered["mode"],
+        "hcl": rendered["hcl"],
+        "policy_requirements": rendered.get("policy_requirements", []),
+    }
+
+
+@mcp.tool()
+@aws_operation('aws_region', execution=True)
+@durable
+def verify_remediation(
+    execution_id: str,
+    aws_region: str = "",
+    expected_account_id: str = "",
+) -> dict:
+    """Re-inspect only the target resource of a completed remediation execution."""
+    progress('Inspecting remediated target resource', execution_id)
+    return run_verify_remediation(execution_id)
 
 
 @mcp.tool()
@@ -703,10 +876,25 @@ def agent_approve(
 @aws_operation('region', scan=True)
 @durable
 def revoke_open_ingress_rule(
-    sg_id: str, port: int, scan_id: str, region: str = "", expected_account_id: str = "", idempotency_key: str = "",
+    sg_id: str,
+    port: int,
+    scan_id: str,
+    region: str = "",
+    expected_account_id: str = "",
+    idempotency_key: str = "",
+    finding_id: str = "",
+    rule: str = "",
 ) -> dict:
     """Prepare exact public ingress removal for review. Does not mutate AWS."""
-    return propose_ingress(sg_id, port, scan_id, idempotency_key)
+    return propose_ingress(
+        sg_id,
+        port,
+        scan_id,
+        idempotency_key,
+        finding_id=finding_id,
+        rule=rule,
+        playbook_id="sg_revoke_public_ingress",
+    )
 
 
 @mcp.tool()

@@ -1,7 +1,7 @@
 import ActionReview from '../ui/ActionReview'
 import { decisionArgs, actionMessage } from '../../utils/approval'
 import ScanCoverage from '../ui/ScanCoverage'
-import { verificationMessage } from '../../utils/assessment'
+import { verificationMessage, targetedVerificationSummary } from '../../utils/assessment'
 import { useState } from 'react'
 import { callTool } from '../../api/mcpClient'
 
@@ -33,14 +33,17 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
   const [showHcl,      setShowHcl]      = useState(false)
   const [showPlan,     setShowPlan]     = useState(false)
   const [error,        setError]        = useState(null)
-  const [verifying,    setVerifying]    = useState(false)
-  const [verifyResult, setVerifyResult] = useState(null)
+  const [verifying,        setVerifying]        = useState(false)
+  const [targetVerify,     setTargetVerify]     = useState(null)
+  const [rescanning,       setRescanning]       = useState(false)
+  const [verifyResult,     setVerifyResult]     = useState(null)
   const [rollingBack,  setRollingBack]  = useState(false)
   const [rollbackDone, setRollbackDone] = useState(false)
   const [resolved,     setResolved]     = useState(false)
 
   const run = async () => {
     setPhase('thinking'); setStage('Queued'); setData(null); setResult(null); setError(null)
+    setTargetVerify(null); setVerifyResult(null)
     try {
       const r = await callTool('agent_run', {
         region, model,
@@ -107,14 +110,31 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
     finally { setRollingBack(false) }
   }
 
-  const verify = async () => {
+  const verifyTarget = async () => {
     setVerifying(true)
+    setTargetVerify(null)
+    try {
+      const r = await callTool('verify_remediation', {
+        execution_id: data.execution_id,
+        aws_region: region || 'us-east-1',
+      })
+      setTargetVerify(r)
+    } catch (e) {
+      setTargetVerify({
+        verification_status: 'verification_incomplete',
+        message: e?.message || 'Target-specific verification request failed.',
+      })
+    } finally { setVerifying(false) }
+  }
+
+  const verify = async () => {
+    setRescanning(true)
     setVerifyResult(null)
     try {
       const r = await callTool('run_security_analysis_with_summary', { model, region: region || 'us-east-1' })
       setVerifyResult(r)
     } catch { setVerifyResult({ status: 'failed' }) }
-    finally { setVerifying(false) }
+    finally { setRescanning(false) }
   }
 
   const reject = async () => {
@@ -174,14 +194,20 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
         {phase === 'awaiting_approval' && data && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
             <div style={{ borderLeft: '2px solid var(--warning)', padding: '8px 14px', background: 'var(--bg-panel)' }}>
-              <div className="aca-row" style={{ gap: 10, marginBottom: 6 }}>
+              <div className="aca-row" style={{ gap: 10, marginBottom: 6, flexWrap: 'wrap' }}>
                 <span className={'aca-badge ' + data.issue.severity.toLowerCase()}>{data.issue.severity}</span>
+                {data.playbook_id && (
+                  <span className="aca-badge blue mono" style={{ fontSize: 10 }}>PLAYBOOK: {data.playbook_id}</span>
+                )}
                 <strong style={{ color: 'var(--text-primary)', fontSize: 14 }}>{data.issue.title}</strong>
               </div>
               <p style={{ margin: '6px 0', color: 'var(--text-secondary)', fontSize: 12, lineHeight: 1.55 }}>
                 {data.issue.description}
               </p>
-              <div className="mono" style={{ color: 'var(--text-muted)', fontSize: 11 }}>{data.issue.resource_id}</div>
+              <div className="mono" style={{ color: 'var(--text-muted)', fontSize: 11 }}>
+                {data.issue.resource_id}
+                {data.issue.finding_id ? ` · ${data.issue.finding_id}` : ''}
+              </div>
             </div>
 
             <div className="aca-summary">{data.summary}</div>
@@ -236,8 +262,11 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
               {result.apply_output}
             </pre>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', borderTop: '1px solid var(--border)', paddingTop: 12 }}>
-              <button className="aca-btn-ghost small" onClick={verify} disabled={verifying}>
-                {verifying ? '…Scanning' : '🔄 Re-scan & Verify'}
+              <button className="aca-btn-primary" style={{ fontSize: 12, padding: '4px 10px' }} onClick={verifyTarget} disabled={verifying}>
+                {verifying ? 'Verifying target…' : '✓ Verify Target Resource'}
+              </button>
+              <button className="aca-btn-ghost small" onClick={verify} disabled={rescanning}>
+                {rescanning ? '…Scanning' : '🔄 Full Re-scan'}
               </button>
               <button className="aca-btn-ghost small" onClick={downloadReport}>
                 ⬇ Download Report
@@ -259,7 +288,7 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
                 </button>
               )}
               <button className="aca-btn-ghost small"
-                onClick={() => { setPhase('idle'); setData(null); setResult(null); setVerifyResult(null); setRollbackDone(false); setResolved(false) }}>
+                onClick={() => { setPhase('idle'); setData(null); setResult(null); setTargetVerify(null); setVerifyResult(null); setRollbackDone(false); setResolved(false) }}>
                 ▶ Run Again
               </button>
             </div>
@@ -279,6 +308,25 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
                 ↩ Reviewed destroy action completed.
               </div>
             )}
+            {targetVerify && (() => {
+              const summary = targetedVerificationSummary(targetVerify)
+              const borderColor = summary.tone === 'success' ? 'var(--success)' : summary.tone === 'error' ? 'var(--error)' : 'var(--warning)'
+              const bgColor = summary.tone === 'success' ? 'var(--success-dim)' : summary.tone === 'error' ? 'var(--error-dim)' : 'var(--warning-dim)'
+              return (
+                <div role="status" style={{
+                  background: bgColor,
+                  border: `1px solid ${borderColor}`,
+                  borderRadius: 6, padding: '10px 14px', fontSize: 12,
+                  color: borderColor, display: 'flex', flexDirection: 'column', gap: 4,
+                }}>
+                  <div className="aca-row" style={{ gap: 8 }}>
+                    <span className={'aca-badge ' + summary.tone}>{summary.badge}</span>
+                    <span>{summary.text}</span>
+                  </div>
+                  <div style={{ color: 'var(--text-secondary)', fontSize: 11 }}>{summary.scope}</div>
+                </div>
+              )
+            })()}
             {verifyResult && (
               <div style={{
                 background: 'var(--warning-dim)',

@@ -7,7 +7,12 @@ import DarkTooltip from '../ui/DarkTooltip'
 import ActionReview from '../ui/ActionReview'
 import ScanCoverage from '../ui/ScanCoverage'
 
-const DIRECT_FIX_RULES = new Set(['SSH_PORT_OPEN', 'RDP_PORT_OPEN'])
+const DIRECT_FIX_RULES = new Set(['SSH_PORT_OPEN', 'RDP_PORT_OPEN', 'UNRESTRICTED_ALL_TRAFFIC'])
+
+const PLAYBOOK_FIX_MAP = {
+  S3_BUCKET_PUBLIC: { id: 's3_harden_bucket', label: 'Review S3 Hardening Playbook' },
+  DEFAULT_VPC_IN_USE: { id: 'vpc_create_private_network', label: 'Review Private VPC Playbook' },
+}
 
 const EXPIRY_OPTIONS = [
   { label: 'No expiry', value: '' },
@@ -16,7 +21,7 @@ const EXPIRY_OPTIONS = [
   { label: '90 days', value: '90' },
 ]
 
-export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFix, onUpdateFindingState }) {
+export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFix, onPlaybookFix, onUpdateFindingState }) {
   const [proposal, setProposal] = useState(null)
   const [open, setOpen] = useState(null)
   const [directFixStatus, setDirectFixStatus] = useState({})
@@ -37,6 +42,16 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
     setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'fixing' }))
     try {
       setProposal(await onDirectFix(f))
+      setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'review' }))
+    } catch (e) {
+      setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'error:' + e.message }))
+    }
+  }
+
+  const handlePlaybookFix = async (f, playbookId) => {
+    setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'fixing' }))
+    try {
+      setProposal(await onPlaybookFix(f, playbookId))
       setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'review' }))
     } catch (e) {
       setDirectFixStatus((s) => ({ ...s, [f.finding_id]: 'error:' + e.message }))
@@ -236,6 +251,22 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
                                 </button>
                               )}
                             </>
+                          )}
+                          {onPlaybookFix && PLAYBOOK_FIX_MAP[f.rule] && (
+                            <button
+                              type="button"
+                              className="aca-btn-primary"
+                              style={{ fontSize: 12, padding: '4px 10px' }}
+                              disabled={directFixStatus[f.finding_id] === 'fixing'}
+                              onClick={() => handlePlaybookFix(f, PLAYBOOK_FIX_MAP[f.rule].id)}
+                            >
+                              {directFixStatus[f.finding_id] === 'fixing' ? 'Preparing…' : PLAYBOOK_FIX_MAP[f.rule].label}
+                            </button>
+                          )}
+                          {!DIRECT_FIX_RULES.has(f.rule) && directFixStatus[f.finding_id]?.startsWith('error:') && (
+                            <span style={{ color: 'var(--error)', fontSize: 12 }}>
+                              ✗ {directFixStatus[f.finding_id].slice(6)}
+                            </span>
                           )}
                           <button className="aca-btn-ghost small" onClick={() => onFix(f)}>
                             Fix with Terraform →

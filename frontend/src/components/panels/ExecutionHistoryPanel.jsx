@@ -2,6 +2,7 @@ import { useState, useEffect, Fragment } from 'react'
 import ActionReview from '../ui/ActionReview'
 import { callTool } from '../../api/mcpClient'
 import { downloadEvidenceReport } from '../../api/reports'
+import { targetedVerificationSummary } from '../../utils/assessment'
 
 export default function ExecutionHistoryPanel() {
   const [items,      setItems]      = useState(null)
@@ -9,6 +10,25 @@ export default function ExecutionHistoryPanel() {
   const [open,       setOpen]       = useState(null)
   const [exporting,  setExporting]  = useState('')
   const [exportErr,  setExportErr]  = useState('')
+  const [verifyingId, setVerifyingId] = useState('')
+  const [verifyErr,   setVerifyErr]   = useState('')
+
+  const handleVerifyTarget = async (execution) => {
+    const executionId = execution.execution_id
+    setVerifyingId(executionId)
+    setVerifyErr('')
+    try {
+      await callTool('verify_remediation', {
+        execution_id: executionId,
+        aws_region: execution.aws_identity?.region || '',
+      })
+      await load()
+    } catch (error) {
+      setVerifyErr(error?.message || 'Unable to verify target resource.')
+    } finally {
+      setVerifyingId('')
+    }
+  }
 
   const handleExport = async (executionId, format) => {
     const key = `${executionId}:${format}`
@@ -115,7 +135,17 @@ export default function ExecutionHistoryPanel() {
                                 {id}
                               </div>
                             </div>
-                            <div style={{ display: 'flex', gap: 8 }}>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              {x.status === 'complete' && (x.resource_id || x.sg_id) && (
+                                <button
+                                  type="button"
+                                  className="aca-btn-ghost small"
+                                  disabled={Boolean(verifyingId)}
+                                  onClick={() => handleVerifyTarget(x)}
+                                >
+                                  {verifyingId === id ? 'Verifying…' : 'Verify Target'}
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 className="aca-btn-ghost small"
@@ -135,9 +165,29 @@ export default function ExecutionHistoryPanel() {
                             </div>
                           </div>
                           {exportErr && <p role="alert" style={{ color: 'var(--error)', fontSize: 12, marginTop: 0 }}>{exportErr}</p>}
-                          <div className="mono" style={{ color: 'var(--text-secondary)', fontSize: 12, marginBottom: 12 }}>
+                          {verifyErr && <p role="alert" style={{ color: 'var(--error)', fontSize: 12, marginTop: 0 }}>{verifyErr}</p>}
+                          <div className="mono" style={{ color: 'var(--text-secondary)', fontSize: 12, marginBottom: 8 }}>
                             {x.aws_identity ? `AWS ${x.aws_identity.account_id} · ${x.aws_identity.region}` : 'Legacy execution: account and region are unverified'}
                           </div>
+                          {(x.finding_id || x.rule || x.playbook_id) && (
+                            <div className="mono" style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 10 }}>
+                              {[x.playbook_id && `playbook: ${x.playbook_id}`, x.rule && `rule: ${x.rule}`, x.resource_id && `target: ${x.resource_id}`, x.finding_id && `finding: ${x.finding_id}`].filter(Boolean).join(' · ')}
+                            </div>
+                          )}
+                          {x.verification && (() => {
+                            const v = targetedVerificationSummary(x.verification)
+                            return (
+                              <div className="aca-summary" style={{ marginBottom: 10, fontSize: 12 }}>
+                                <span className={'aca-badge ' + v.tone} style={{ marginRight: 8 }}>{v.badge}</span>
+                                {v.text}
+                                {x.verification.verified_at && (
+                                  <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11, marginLeft: 8 }}>
+                                    ({x.verification.verified_at})
+                                  </span>
+                                )}
+                              </div>
+                            )
+                          })()}
                           {x.status === 'awaiting_approval' && x.approval_digest && <ActionReview key={id} proposal={x} onComplete={load} onClose={load} />}
                           {x.error && <p role="status">{x.error}</p>}
                           {(x.events || []).map((event, i) => <div key={i} className="mono" style={{ fontSize: 11 }}>
