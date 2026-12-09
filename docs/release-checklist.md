@@ -114,12 +114,15 @@ git push origin v1.0.0
 
 ### Scope & Supported Resources
 - **Target deployment:** Single operator, single pinned AWS account (`ACA_AWS_ACCOUNT_ID`).
-- **Read-only AWS scanners (5 services, 7 deterministic rules):**
-  - EC2 instances & Security Groups (`SSH_PORT_OPEN`, `RDP_PORT_OPEN`, `UNRESTRICTED_ALL_TRAFFIC` across port ranges, protocols, IPv4 `0.0.0.0/0`, IPv6 `::/0`)
+- **Read-only AWS scanners (8 services, 14 deterministic rules, stable finding IDs & lifecycle states):**
+  - EC2 instances, Security Groups & EBS volumes (`SSH_PORT_OPEN`, `RDP_PORT_OPEN`, `UNRESTRICTED_ALL_TRAFFIC` across port ranges, protocols, IPv4 `0.0.0.0/0`, IPv6 `::/0`; `EBS_VOLUME_UNENCRYPTED`)
   - S3 buckets (`S3_BUCKET_PUBLIC` inspecting bucket/account Public Access Block, ACL, and policy status; does not perform anonymous object reads)
-  - IAM users (`IAM_USER_NO_MFA`, `IAM_USER_INACTIVE` for 90+ day console inactivity; programmatic key activity is not asserted as inactive)
+  - IAM users & account baseline (`IAM_USER_NO_MFA`, `IAM_USER_INACTIVE` for 90+ day console inactivity, `IAM_ACCESS_KEY_STALE` for active keys >90 days unused/unrotated, `IAM_ROOT_NO_MFA`, `IAM_PASSWORD_POLICY_WEAK`)
   - VPCs (`DEFAULT_VPC_IN_USE`)
+  - RDS (`RDS_INSTANCE_PUBLIC`, `RDS_SNAPSHOT_PUBLIC` for manual DB snapshots; Aurora cluster snapshots are not assessed)
+  - CloudTrail (`CLOUDTRAIL_NOT_MULTI_REGION` inspecting active multi-region trails; event selectors and organization trails are not assessed)
   - Cost Explorer (`GetCostAndUsage` UTC month-to-date and completed-month comparison; estimated UnblendedCost, not final invoices)
+  - Durable content-addressed `finding_id`s (`fnd_<sha256[:16]>`) and SQLite `finding_states` supporting operator acknowledgement/suppression with reason and optional expiry.
 - **Guarded remediation & Terraform runner:**
   - Direct EC2 public ingress revocation (`revoke_open_ingress_rule`) with exact drift detection before mutation.
   - Isolated non-root Docker Terraform runner (`runner/policy.py` allowlist): private S3 buckets (with mandatory Public Access Block, versioning, AES256 encryption), VPCs, private subnets, security groups, bounded EC2 instances, key pairs, `random_id`, and RSA-4096 `tls_private_key.ssh`.
@@ -131,13 +134,13 @@ git push origin v1.0.0
 ### Explicit Gaps & Non-Goals (Deferred Post-v1)
 - Single-operator authentication only (multi-user RBAC / OIDC SSO is out of scope for v1).
 - Single pinned AWS account per deployment (cross-account `sts:AssumeRole` onboarding is deferred).
-- Does not scan RDS, EBS encryption, CloudTrail, KMS, Lambda, EKS, or IAM password policy/root MFA.
+- Does not scan KMS, Lambda, EKS, Aurora cluster snapshots, or CloudTrail organization/event selectors.
 - No scheduled unattended background scans or automated remediation without human approval.
 - Upstream `chromadb 1.5.9` carries 5 OSV advisories (`PYSEC-2026-311`, `3813..3815`) with no published fix yet; mitigated by local embedded `PersistentClient` (no network server exposed) and authenticated single-operator upload.
 
 ### Persistent Data & Backup Requirements
 - Back up all **five** Docker volumes together while writers are stopped:
-  `app_data` (SQLite schema v5 + locks), `chroma_data`, `terraform_workdirs`,
+  `app_data` (SQLite schema v6 + locks + finding lifecycle states), `chroma_data`, `terraform_workdirs`,
   `runner_control` (one-shot execution ledger), and `runner_credentials`.
 - Read-only job results are automatically pruned per `ACA_JOB_RETENTION_DAYS`
   (default `7`) and `ACA_MAX_STORED_JOBS` (default `200`); active jobs, locks,

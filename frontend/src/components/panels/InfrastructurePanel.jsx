@@ -3,19 +3,26 @@ import {
 } from 'recharts'
 import { CHART_COLORS } from '../../utils/constants'
 import ScanCoverage from '../ui/ScanCoverage'
-import { inventoryValue } from '../../utils/assessment'
+import { infrastructureInventory } from '../../utils/assessment'
 import DarkTooltip from '../ui/DarkTooltip'
 
+const TILE_COLORS = {
+  EC2: CHART_COLORS.blue,
+  S3: CHART_COLORS.success,
+  IAM: CHART_COLORS.warning,
+  SG: CHART_COLORS.error,
+  VPC: '#a78bfa',
+  EBS: '#38bdf8',
+  RDS: '#f472b6',
+  Trail: '#fb923c',
+}
+
 export default function InfrastructurePanel({ data, loading, onScan, lastRefresh }) {
-  const tiles = data ? [
-    { key: 'EC2', value: inventoryValue(data.ec2), color: CHART_COLORS.blue },
-    { key: 'S3',  value: inventoryValue(data.s3), color: CHART_COLORS.success },
-    { key: 'IAM', value: inventoryValue(data.iam, 'user_count'), color: CHART_COLORS.warning },
-    { key: 'SG',  value: inventoryValue(data.security_groups), color: CHART_COLORS.error },
-    { key: 'VPC', value: inventoryValue(data.vpc), color: '#a78bfa' },
-  ] : []
-  const barData    = tiles.filter((t) => t.value !== null).map((t) => ({ name: t.key, value: t.value, fill: t.color }))
-  const tileLabels = { EC2: 'EC2 Instances', S3: 'S3 Buckets', IAM: 'IAM Users', SG: 'Security Groups', VPC: 'VPCs' }
+  const tiles = infrastructureInventory(data).map((item) => ({
+    ...item,
+    color: TILE_COLORS[item.key] || CHART_COLORS.blue,
+  }))
+  const barData = tiles.filter((t) => t.value !== null).map((t) => ({ name: t.key, value: t.value, fill: t.color }))
 
   return (
     <section className="aca-panel" style={{ gridColumn: 'span 5' }}>
@@ -43,8 +50,8 @@ export default function InfrastructurePanel({ data, loading, onScan, lastRefresh
         {!data && !loading && <div className="aca-empty">Run a scan to load infrastructure data</div>}
         {loading && (
           <div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-              {[0,1,2,3,4].map((i) => <div key={i} className="aca-skel" style={{ height: 82 }} />)}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(136px, 1fr))', gap: 10 }}>
+              {[0,1,2,3,4,5,6,7].map((i) => <div key={i} className="aca-skel" style={{ height: 82 }} />)}
             </div>
             <div className="aca-skel" style={{ height: 160, marginTop: 12 }} />
           </div>
@@ -52,13 +59,13 @@ export default function InfrastructurePanel({ data, loading, onScan, lastRefresh
         {data && !loading && (
           <div>
             <ScanCoverage data={data} />
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(136px, 1fr))', gap: 10 }}>
               {tiles.map((t) => (
                 <div key={t.key} className="aca-tile">
                   <div className="aca-tile-value mono">{t.value ?? 'Unknown'}</div>
                   <div className="aca-tile-label">
                     <span style={{ width: 6, height: 6, borderRadius: 1, background: t.color, display: 'inline-block' }} />
-                    {tileLabels[t.key]}
+                    {t.label}
                   </div>
                 </div>
               ))}

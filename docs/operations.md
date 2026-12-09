@@ -149,11 +149,12 @@ in the non-root web API. Only the trusted runner mounts `terraform_workdirs` at
 receives one workspace subpath. A private `runner_credentials` volume is mounted
 read-only in the API/background worker/runner; it is absent from Terraform job containers. Outside Docker, API defaults
 remain `backend/data` and `backend/chroma_db`; Terraform still requires the runner.
-`ACA_DATA_DIR` and `CHROMA_DB_PATH` configure API storage. SQLite uses schema version 5, including
+`ACA_DATA_DIR` and `CHROMA_DB_PATH` configure API storage. SQLite uses schema version 6, including
 server sessions, login throttling, scan provenance, idempotency requests, target
-locks and execution transition events. Upgrading a version-1, version-2 or
-version-3 or version-4 database first creates a SQLite snapshot under
-`data/backups/schema-vN-*.sqlite3`, preserving execution history and sessions.
+locks, execution transition events, durable jobs, and operator finding lifecycle
+states (`finding_states`). Upgrading a version-1 through version-5 database first
+creates a SQLite snapshot under `data/backups/schema-vN-*.sqlite3`, preserving
+execution history, sessions, and existing records.
 Durable jobs, worker claims and progress are persisted in this database. See Background jobs below.
 Existing execution dictionaries and history response shapes remain supported.
 Updating an unknown execution now raises an error rather than silently succeeding.
@@ -1073,7 +1074,7 @@ in [docs/sandbox-acceptance.md](sandbox-acceptance.md).
 
 | Storage area | Location / Docker volume | Contents stored | Sensitivity | Retention rule |
 | --- | --- | --- | --- | --- |
-| SQLite `executions`, `action_events`, `action_locks`, `action_requests`, `scans` | `app_data/aca.sqlite3` (`0600`) | Reviewed proposals, approval digests, actor/identity attribution, target locks, scan coverage records | High (audit evidence; no AWS/LLM secrets) | **Permanently retained** by automated maintenance; never pruned. |
+| SQLite `executions`, `action_events`, `action_locks`, `action_requests`, `scans`, `finding_states` | `app_data/aca.sqlite3` (`0600`) | Reviewed proposals, approval digests, actor/identity attribution, target locks, scan coverage records, operator finding acknowledgements/suppressions | High (audit evidence; no AWS/LLM secrets) | **Permanently retained** by automated maintenance; never pruned. |
 | SQLite `jobs`, `job_requests` | `app_data/aca.sqlite3` (`0600`) | Durable job status, timeline events, idempotency hashes, and result blobs (scans, costs, LLM output) | High (read-only results may hold AWS inventory/LLM text) | Terminal read-only `result` blobs scrubbed after `ACA_JOB_RETENTION_DAYS` (default `7`) or above `ACA_MAX_STORED_JOBS` (default `200`). Action/evidence/active jobs permanently preserved. |
 | SQLite `sessions`, `login_attempts` | `app_data/aca.sqlite3` (`0600`) | SHA-256 session token hashes, CSRF tokens, operator login rate-limit windows | High (auth state) | Expired rows deleted on login and during periodic retention pruning. |
 | Knowledge base vector store | `chroma_data` (`0700` / `10001:10001`) | Seeded security guidelines and operator-uploaded PDF/text chunks + replacement journal | Medium (operator documents) | Operator-managed via RAG add/replace/delete tools. |
@@ -1104,7 +1105,7 @@ Scrubbing replaces only `job["result"]` with a bounded marker
 - Any mutation/proposal job (`_approved_action`, `_legacy_action`,
   `run_terraform_plan_mcp`, `revoke_open_ingress_rule`, `rollback_execution`, or any
   `agent_run` that created an `execution_id`)
-- `executions`, `action_events`, `action_locks`, `action_requests`, `scans`, or `job_requests`
+- `executions`, `action_events`, `action_locks`, `action_requests`, `scans`, `finding_states`, or `job_requests`
 
 The worker runs retention pruning automatically at most once per hour (tracked via
 `metadata.last_retention_prune_at`), and operators can invoke it explicitly at any time:

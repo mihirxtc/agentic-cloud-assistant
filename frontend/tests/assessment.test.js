@@ -1,6 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { isAssessmentComplete, inventoryValue, verificationMessage } from '../src/utils/assessment.js'
+import {
+  infrastructureInventory,
+  isAssessmentComplete,
+  inventoryValue,
+  verificationMessage,
+} from '../src/utils/assessment.js'
 
 test('incomplete or legacy responses cannot receive a complete assessment score', () => {
   for (const status of ['partial', 'failed', undefined]) {
@@ -17,6 +22,25 @@ test('inventory distinguishes unknown from a verified empty service', () => {
   assert.equal(inventoryValue({ status: 'ok', coverage: 'complete', count: 0 }), 0)
   assert.equal(inventoryValue({ status: 'partial', count: 2 }), 2)
   assert.equal(inventoryValue({ status: 'ok', user_count: 3 }, 'user_count'), 3)
+})
+
+test('infrastructureInventory covers all 8 Phase 3.1 services and preserves unknown on denied/missing services', () => {
+  const tiles = infrastructureInventory({
+    ec2: { status: 'ok', coverage: 'complete', count: 2 },
+    s3: { status: 'ok', coverage: 'complete', count: 1 },
+    iam: { status: 'ok', coverage: 'complete', user_count: 4 },
+    security_groups: { status: 'ok', coverage: 'complete', count: 3 },
+    vpc: { status: 'ok', coverage: 'complete', count: 1 },
+    ebs: { status: 'ok', coverage: 'complete', count: 5 },
+    rds: { status: 'error', coverage: 'failed', count: 0 },
+    cloudtrail: { status: 'ok', coverage: 'complete', count: 0 },
+  })
+  assert.equal(tiles.length, 8)
+  assert.deepEqual(
+    Object.fromEntries(tiles.map((t) => [t.key, t.value])),
+    { EC2: 2, S3: 1, IAM: 4, SG: 3, VPC: 1, EBS: 5, RDS: null, Trail: 0 },
+  )
+  assert.deepEqual(infrastructureInventory(null), [])
 })
 
 test('complete zero-finding rescans do not claim an individual fix is confirmed', () => {

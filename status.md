@@ -1,6 +1,58 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **7 December 2026** (UTC).
+Updated: **9 December 2026** (UTC).
+
+## Expanded AWS scanners, 14 deterministic rules & finding lifecycle states (Phase 3.1) — 9 December 2026
+
+Completed Phase 3.1 on branch `phase-3-1-scanners-and-finding-lifecycle` (from `main` `9590d69`),
+expanding read-only AWS coverage from 5 services / 7 rules to 8 services / 14 rules and
+adding durable finding IDs and operator lifecycle states:
+
+- **Expanded read-only AWS scanners & MCP tools (`backend/services/aws_scanner.py`, `backend/mcp_server.py`, `backend/services/jobs.py`, `backend/docs_generator.py`):**
+  - Added `scan_ebs` (`ec2:DescribeVolumes`), `scan_rds` (`rds:DescribeDBInstances`,
+    `rds:DescribeDBSnapshots`, `rds:DescribeDBSnapshotAttributes`), and `scan_cloudtrail`
+    (`cloudtrail:DescribeTrails`, `cloudtrail:GetTrailStatus`), plus IAM account checks
+    (`iam:GetAccountPasswordPolicy`, `iam:GetAccountSummary` for root MFA, and access-key
+    creation timestamps).
+  - Wired all 8 services into `full_aws_scan`, exposed `scan_ebs_volumes`,
+    `scan_rds_resources`, and `scan_cloudtrail_trails`, and registered them in
+    `PRUNABLE_READ_OPERATIONS` while preserving strict `complete`/`partial`/`failed`
+    coverage and `null` for denied/unknown checks.
+- **14 deterministic security rules & suppression-aware check scoring (`backend/services/security_analyzer.py`, `backend/services/scan_coverage.py`, `backend/services/health_score.py`):**
+  - Added `IAM_ROOT_NO_MFA`, `IAM_PASSWORD_POLICY_WEAK`, `IAM_ACCESS_KEY_STALE`,
+    `EBS_VOLUME_UNENCRYPTED`, `RDS_INSTANCE_PUBLIC`, `RDS_SNAPSHOT_PUBLIC`, and
+    `CLOUDTRAIL_NOT_MULTI_REGION` alongside the existing 7 rules.
+  - Replaced list-index finding identifiers with content-addressed `stable_finding_id(...)`
+    (`fnd_<sha256[:16]>`) scoped by account, region, rule, resource, and discriminator.
+  - Updated `health_score(...)` with weights for all 14 rule families and excluded
+    actively suppressed findings from failing-rule penalties while reporting
+    `suppressed_findings`.
+- **SQLite schema v6 & lifecycle API/UI (`backend/services/storage.py`, `backend/http_app.py`, `frontend/src/api/findings.js`, `frontend/src/utils/assessment.js`, `frontend/src/components/Dashboard.jsx`, `frontend/src/components/panels/SecurityPanel.jsx`, `frontend/src/components/panels/InfrastructurePanel.jsx`, `frontend/nginx.conf`, `frontend/vite.config.js`):**
+  - Upgraded SQLite from schema v5 to v6 (with automatic pre-upgrade backup under
+    `data/backups/schema-v5-*.sqlite3`), adding persistent `finding_states`
+    (`acknowledged` / `suppressed`, reason, actor, updated timestamp, optional UTC expiry).
+  - Added authenticated `GET /findings/states`, `POST /findings/{finding_id}/state`,
+    `DELETE /findings/{finding_id}/state`, MCP tools `list_finding_states` /
+    `set_finding_state`, `/findings` Vite/Nginx proxy routes, Acknowledge/Suppress/Restore
+    controls in `SecurityPanel`, and all 8 service tiles (`EC2`, `S3`, `IAM`, `SG`, `VPC`,
+    `EBS`, `RDS`, `Trail`) in `InfrastructurePanel`.
+- **Documentation & sandbox IAM alignment (`docs/sandbox-acceptance.md`, `docs/omarchy-aws-setup.md`, `docs/release-checklist.md`, `docs/operations.md`, `todo.md`):**
+  - Added the 8 new read-only IAM actions to `IdentityAndReadOnlyScans` in
+    `docs/sandbox-acceptance.md` and updated release notes, operations data inventory,
+    and setup guides to reflect 8 services, 14 rules, and SQLite schema v6.
+- **Verification (9 December 2026):**
+  - **Backend:** `cd backend && ../.venv/bin/python -m pytest -q` passed
+    (**430 passed, 0 skipped** in 141.40s, including `test_phase3_1_scanners_and_lifecycle.py`,
+    HTTP `TestClient`, real ChromaDB, and real `all-MiniLM-L6-v2` tests);
+    `python -m compileall -q` passed.
+  - **Scripts & hygiene:** `.venv/bin/python -m unittest discover -s scripts/tests -v`
+    passed (**14/14**); `git diff --check` passed.
+  - **Frontend:** `npm run lint`, `npm test` (**42/42**, including `findings.test.js` and
+    8-service `infrastructureInventory` coverage), and `npm run build` (**0 warnings**,
+    `62.09 kB` main bundle) all passed.
+- **Remaining v1 release gates:**
+  - Live sandbox AWS acceptance (`P0.3`, specification in `docs/sandbox-acceptance.md`).
+  - Clean-host release rehearsal & v1.0.0 tag (`P1.4`, procedure in `docs/release-checklist.md`).
 
 ## Live P0.4 AI/RAG acceptance & P1.4 release-rehearsal tooling — 7 December 2026
 
