@@ -61,6 +61,7 @@ credentials in `backend/.env`:
         "ec2:DescribeSecurityGroups",
         "ec2:DescribeVpcs",
         "ec2:DescribeSubnets",
+        "ec2:DescribeVolumes",
         "s3:ListAllMyBuckets",
         "s3:GetBucketPublicAccessBlock",
         "s3:GetBucketAcl",
@@ -72,7 +73,14 @@ credentials in `backend/.env`:
         "iam:ListUserPolicies",
         "iam:ListGroupsForUser",
         "iam:ListAccessKeys",
-        "iam:GetAccessKeyLastUsed"
+        "iam:GetAccessKeyLastUsed",
+        "iam:GetAccountPasswordPolicy",
+        "iam:GetAccountSummary",
+        "rds:DescribeDBInstances",
+        "rds:DescribeDBSnapshots",
+        "rds:DescribeDBSnapshotAttributes",
+        "cloudtrail:DescribeTrails",
+        "cloudtrail:GetTrailStatus"
       ],
       "Resource": "*"
     },

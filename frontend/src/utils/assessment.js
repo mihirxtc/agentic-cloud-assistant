@@ -3,10 +3,31 @@ export function isAssessmentComplete(data) {
   return data?.status === 'complete' && data?.coverage?.status === 'complete'
 }
 
+export const INFRASTRUCTURE_SERVICES = [
+  { key: 'EC2', field: 'ec2', label: 'EC2 Instances' },
+  { key: 'S3', field: 's3', label: 'S3 Buckets' },
+  { key: 'IAM', field: 'iam', countKey: 'user_count', label: 'IAM Users' },
+  { key: 'SG', field: 'security_groups', label: 'Security Groups' },
+  { key: 'VPC', field: 'vpc', label: 'VPCs' },
+  { key: 'EBS', field: 'ebs', label: 'EBS Volumes' },
+  { key: 'RDS', field: 'rds', label: 'RDS Instances' },
+  { key: 'Trail', field: 'cloudtrail', label: 'CloudTrail' },
+]
+
 export function inventoryValue(service, countKey = 'count') {
   if (!service || service.coverage === 'failed' || service.status === 'error') return null
   const count = service[countKey]
   return Number.isFinite(count) ? count : null
+}
+
+export function infrastructureInventory(data) {
+  if (!data) return []
+  return INFRASTRUCTURE_SERVICES.map(({ key, field, countKey = 'count', label }) => ({
+    key,
+    field,
+    label,
+    value: inventoryValue(data[field], countKey),
+  }))
 }
 
 export function verificationMessage(data) {
