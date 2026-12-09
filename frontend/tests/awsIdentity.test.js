@@ -15,6 +15,12 @@ test('verification establishes an account and injects it into every AWS request'
     hcl_config: 'test', aws_region: identity.region, expected_account_id: identity.account_id,
   })
   assert.equal(aws.withAwsIdentity('get_cost_with_summary', {}).region, identity.region)
+  assert.deepEqual(aws.withAwsIdentity('propose_remediation_playbook', { playbook_id: 's3_harden_bucket' }), {
+    playbook_id: 's3_harden_bucket', region: identity.region, expected_account_id: identity.account_id,
+  })
+  assert.deepEqual(aws.withAwsIdentity('verify_remediation', { execution_id: 'exec-1' }), {
+    execution_id: 'exec-1', aws_region: identity.region, expected_account_id: identity.account_id,
+  })
 })
 
 test('unverified actions and different regions are rejected; local rejection and RAG still work', async (t) => {

@@ -28,7 +28,10 @@ def _key(value, prefix):
 
 
 def action_view(entry):
-    return {key: value for key, value in entry.items() if key not in ('manifest', 'permissions', 'decision_key', 'lock_key')}
+    return {
+        key: value for key, value in entry.items()
+        if key not in ('manifest', 'permissions', 'authorize_permissions', 'decision_key', 'lock_key')
+    }
 
 
 def manifest(entry):
@@ -44,7 +47,24 @@ def manifest(entry):
 def seal(entry):
     content = {key: entry.get(key) for key in ('action_type', 'workspace_id', 'plan_file', 'manifest',
                                                'permissions', 'sg_id', 'port', 'aws_identity', 'plan_output', 'runner_contract')}
+    if entry.get('action_type') == 'sg_restrict' or entry.get('authorize_permissions') is not None:
+        content['authorize_permissions'] = entry.get('authorize_permissions')
     return fingerprint(content)
+
+
+def _target_fields(*, finding_id='', resource_id='', resource_type='', rule='', playbook_id=''):
+    fields = {}
+    for key, value in (
+        ('finding_id', finding_id),
+        ('resource_id', resource_id),
+        ('resource_type', resource_type),
+        ('rule', rule),
+        ('playbook_id', playbook_id),
+    ):
+        clean = str(value or '').strip()
+        if clean:
+            fields[key] = clean
+    return fields
 
 
 def _begin(action_type, lock_key, request, idempotency_key='', reserve=False, **fields):
@@ -65,7 +85,7 @@ def _prepare(entry, result):
     if result.get('success'):
         try:
             updated = {**entry, **updates}
-            if entry['action_type'] != 'sg_revoke':
+            if entry['action_type'] not in ('sg_revoke', 'sg_restrict'):
                 updated['manifest'] = manifest(updated)
             updated['approval_digest'] = seal(updated)
             updates.update(manifest=updated.get('manifest'), approval_digest=updated['approval_digest'], status='awaiting_approval')
@@ -78,11 +98,29 @@ def _prepare(entry, result):
     return action_view(store.prepare_action(entry['execution_id'], updates))
 
 
-def propose_terraform(hcl, description='', idempotency_key='', scan_id=''):
+def propose_terraform(
+    hcl,
+    description='',
+    idempotency_key='',
+    scan_id='',
+    *,
+    finding_id='',
+    resource_id='',
+    resource_type='',
+    rule='',
+    playbook_id='',
+):
     from services import execution_service as execution
     # Each normal proposal creates its own workspace.
     workspace = execution.create_execution_id()
     extra = {'scan_id': scan_id} if scan_id else {}
+    extra.update(_target_fields(
+        finding_id=finding_id,
+        resource_id=resource_id,
+        resource_type=resource_type,
+        rule=rule,
+        playbook_id=playbook_id,
+    ))
     entry, created = _begin('terraform_apply', 'tf:' + workspace, {'hcl': hcl, 'description': description},
                              idempotency_key, reserve=True, execution_id=workspace, workspace_id=workspace, plan_file='tfplan', description=description, runner_contract=1, **extra)
     if not created:
@@ -112,13 +150,56 @@ def _permissions(sg_id, port):
     return sorted(rules, key=lambda item: json.dumps(item, sort_keys=True))
 
 
-def propose_ingress(sg_id, port, scan_id, idempotency_key=''):
+def _authorize_permissions_for_cidrs(sg_id, port, admin_cidrs):
+    import ipaddress
+    client = get_connection().client('ec2', region_name=get_connection().region)
+    response = client.describe_security_groups(GroupIds=[sg_id])
+    if len(response.get('SecurityGroups', [])) != 1:
+        raise ValueError('Security group was not found')
+    existing_v4 = set()
+    existing_v6 = set()
+    for perm in response['SecurityGroups'][0].get('IpPermissions', []):
+        if str(perm.get('IpProtocol')) in ('tcp', '6') and perm.get('FromPort') == port and perm.get('ToPort') == port:
+            existing_v4.update(item.get('CidrIp') for item in perm.get('IpRanges', []) if item.get('CidrIp'))
+            existing_v6.update(item.get('CidrIpv6') for item in perm.get('Ipv6Ranges', []) if item.get('CidrIpv6'))
+    v4 = [{'CidrIp': cidr} for cidr in sorted(admin_cidrs) if ipaddress.ip_network(cidr).version == 4 and cidr not in existing_v4]
+    v6 = [{'CidrIpv6': cidr} for cidr in sorted(admin_cidrs) if ipaddress.ip_network(cidr).version == 6 and cidr not in existing_v6]
+    if not v4 and not v6:
+        return []
+    entry = {'IpProtocol': 'tcp', 'FromPort': port, 'ToPort': port}
+    if v4:
+        entry['IpRanges'] = v4
+    if v6:
+        entry['Ipv6Ranges'] = v6
+    return [entry]
+
+
+def propose_ingress(
+    sg_id,
+    port,
+    scan_id,
+    idempotency_key='',
+    *,
+    finding_id='',
+    resource_id='',
+    resource_type='',
+    rule='',
+    playbook_id='',
+):
     require_scan_connection(scan_id, get_connection().region)
     if port not in (22, 3389, -1):
         raise ValueError('Only SSH, RDP and all-protocol remediation is supported')
+    default_rule = {22: 'SSH_PORT_OPEN', 3389: 'RDP_PORT_OPEN', -1: 'UNRESTRICTED_ALL_TRAFFIC'}[port]
+    extra = _target_fields(
+        finding_id=finding_id,
+        resource_id=resource_id or sg_id,
+        resource_type=resource_type or 'EC2_SECURITY_GROUP',
+        rule=rule or default_rule,
+        playbook_id=playbook_id,
+    )
     entry, created = _begin('sg_revoke', 'sg:' + fingerprint([_identity()['account_id'], _identity()['region'], sg_id]),
                              {'sg_id': sg_id, 'port': port, 'scan_id': scan_id}, idempotency_key,
-                             sg_id=sg_id, port=port, scan_id=scan_id, description='Review public ingress removal')
+                             sg_id=sg_id, port=port, scan_id=scan_id, description='Review public ingress removal', **extra)
     if not created:
         return action_view(entry)
     try:
@@ -129,6 +210,70 @@ def propose_ingress(sg_id, port, scan_id, idempotency_key=''):
                                 'plan_output': json.dumps({'action': 'RevokeSecurityGroupIngress', 'group_id': sg_id,
                                                            'permissions': permissions}, indent=2),
                                 'resources_to_add': 0, 'resources_to_change': 1, 'resources_to_destroy': 0})
+    except Exception:
+        return _prepare(entry, {'success': False, 'error': 'Ingress inspection failed or no matching public rule remains; rescan before retrying'})
+
+
+def propose_ingress_restrict(
+    sg_id,
+    port,
+    scan_id,
+    admin_cidrs=None,
+    idempotency_key='',
+    *,
+    finding_id='',
+    resource_id='',
+    resource_type='',
+    rule='',
+    playbook_id='sg_restrict_to_admin_cidrs',
+):
+    from services.remediation_playbooks import validate_admin_cidrs
+    require_scan_connection(scan_id, get_connection().region)
+    if port not in (22, 3389):
+        raise ValueError('Restricted admin-CIDR remediation supports SSH (22) and RDP (3389) only')
+    validated_cidrs = validate_admin_cidrs(admin_cidrs)
+    default_rule = {22: 'SSH_PORT_OPEN', 3389: 'RDP_PORT_OPEN'}[port]
+    extra = _target_fields(
+        finding_id=finding_id,
+        resource_id=resource_id or sg_id,
+        resource_type=resource_type or 'EC2_SECURITY_GROUP',
+        rule=rule or default_rule,
+        playbook_id=playbook_id,
+    )
+    entry, created = _begin(
+        'sg_restrict',
+        'sg:' + fingerprint([_identity()['account_id'], _identity()['region'], sg_id]),
+        {'sg_id': sg_id, 'port': port, 'scan_id': scan_id, 'admin_cidrs': validated_cidrs},
+        idempotency_key,
+        sg_id=sg_id,
+        port=port,
+        scan_id=scan_id,
+        admin_cidrs=validated_cidrs,
+        description=f"Review public ingress restriction on {sg_id} (port {port}) to {', '.join(validated_cidrs)}",
+        **extra,
+    )
+    if not created:
+        return action_view(entry)
+    try:
+        permissions = _permissions(sg_id, port)
+        if not permissions:
+            raise ValueError('No matching public rules remain; rescan before proposing changes')
+        authorize_permissions = _authorize_permissions_for_cidrs(sg_id, port, validated_cidrs)
+        return _prepare(entry, {
+            'success': True,
+            'permissions': permissions,
+            'authorize_permissions': authorize_permissions,
+            'plan_output': json.dumps({
+                'actions': ['RevokeSecurityGroupIngress', 'AuthorizeSecurityGroupIngress'] if authorize_permissions else ['RevokeSecurityGroupIngress'],
+                'group_id': sg_id,
+                'revoke_permissions': permissions,
+                'authorize_permissions': authorize_permissions,
+                'admin_cidrs': validated_cidrs,
+            }, indent=2),
+            'resources_to_add': 0,
+            'resources_to_change': 1,
+            'resources_to_destroy': 0,
+        })
     except Exception:
         return _prepare(entry, {'success': False, 'error': 'Ingress inspection failed or no matching public rule remains; rescan before retrying'})
 
@@ -181,7 +326,7 @@ def execute_claimed(entry):
         require_record_connection(execution_id)
         if seal(entry) != entry['approval_digest']:
             raise ValueError('Reviewed action metadata changed')
-        if entry['action_type'] == 'sg_revoke':
+        if entry['action_type'] in ('sg_revoke', 'sg_restrict'):
             if _permissions(entry['sg_id'], entry['port']) != entry['permissions']:
                 raise ValueError('Ingress rules changed since review; create a new proposal')
         elif manifest(entry) != entry['manifest']:
@@ -196,6 +341,17 @@ def execute_claimed(entry):
             progress('Dispatching reviewed ingress removal', execution_id)
             client.revoke_security_group_ingress(GroupId=entry['sg_id'], IpPermissions=entry['permissions'])
             result = {'success': True, 'apply_output': 'Reviewed ingress rules revoked', 'resources_applied': [entry['sg_id']]}
+        elif entry['action_type'] == 'sg_restrict':
+            client = get_connection().client('ec2', region_name=get_connection().region)
+            progress('Dispatching reviewed ingress restriction', execution_id)
+            client.revoke_security_group_ingress(GroupId=entry['sg_id'], IpPermissions=entry['permissions'])
+            if entry.get('authorize_permissions'):
+                client.authorize_security_group_ingress(GroupId=entry['sg_id'], IpPermissions=entry['authorize_permissions'])
+            result = {
+                'success': True,
+                'apply_output': 'Reviewed public ingress revoked and restricted to approved admin CIDRs',
+                'resources_applied': [entry['sg_id']],
+            }
         else:
             progress('Applying reviewed Terraform plan', execution_id)
             result = execution.run_terraform_apply(execution_id)

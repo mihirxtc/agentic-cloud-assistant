@@ -37,3 +37,33 @@ export function verificationMessage(data) {
   }
   return `Completed built-in checks: ${count} finding(s). Review whether the original issue is resolved; this scan does not prove the account is secure.`
 }
+
+export function targetedVerificationSummary(result) {
+  const status = result?.verification_status
+  const scope = result?.scope || 'Targeted single-resource inspection only; does not audit other AWS resources or security rules.'
+  if (status === 'verified_fixed') {
+    return {
+      status,
+      tone: 'success',
+      badge: 'VERIFIED FIXED',
+      text: result?.message || 'Verified fixed on the target resource.',
+      scope,
+    }
+  }
+  if (status === 'still_vulnerable') {
+    return {
+      status,
+      tone: 'error',
+      badge: 'STILL VULNERABLE',
+      text: result?.message || 'Target resource still matches the security finding.',
+      scope,
+    }
+  }
+  return {
+    status: 'verification_incomplete',
+    tone: 'warning',
+    badge: 'VERIFICATION INCOMPLETE',
+    text: result?.message || 'Target-specific verification could not confirm remediation.',
+    scope,
+  }
+}
