@@ -75,12 +75,14 @@ export default function Dashboard({ onOpenSettings }) {
     } catch (error) { setSecurity(null); setSecurityScore(null); toast.error(error.message) } finally { setSecurityLoading(false) }
   }, [keys.model, keys.region])
 
-  const runCost = async () => {
+  const runCost = async (tagKey = '') => {
     setCostLoading(true)
     try {
-      setCost(await callTool('get_cost_with_summary', {
-        model:   keys.model,
-      }))
+      const args = { model: keys.model }
+      if (typeof tagKey === 'string' && tagKey.trim()) {
+        args.tag_key = tagKey.trim()
+      }
+      setCost(await callTool('get_cost_with_summary', args))
     } catch (error) { setCost(null); toast.error(error.message) } finally { setCostLoading(false) }
   }
 

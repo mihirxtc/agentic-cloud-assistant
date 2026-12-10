@@ -140,7 +140,7 @@ def test_cost_and_inventory_use_the_same_operation_credentials(verified, monkeyp
     result = server.estimate_costs(region=value.region)
     assert result['aws_identity']['account_id'] == ACCOUNT
     assert all(call.kwargs['region_name'] == 'us-east-1' for call in value.session.client.call_args_list)
-    assert clients['ce'].get_cost_and_usage.call_count == 3
+    assert clients['ce'].get_cost_and_usage.call_count == 5
     verifier.assert_called_once()
 
 

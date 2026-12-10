@@ -1,6 +1,53 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **9 December 2026** (UTC).
+Updated: **10 December 2026** (UTC).
+
+## FinOps enhancements: AWS Budgets, Cost Forecast, breakdowns & idle-resource signals (Phase 3.3) — 10 December 2026
+
+Completed Phase 3.3 (wrapping up all of Phase 3) on branch `phase-3-3-finops-enhancements`
+(from `main` `be82f1b`), expanding FinOps visibility while preserving currency, estimation,
+and missing-data safety guarantees:
+
+- **AWS Budgets & Cost Explorer forecast (`backend/services/cost_analyzer.py`):**
+  - Added `get_budgets_status()` (`budgets:ViewBudget` / `DescribeBudgets` with pagination
+    cycle checks, currency/limit validation, `exceeded` / `forecast_exceeded` / `warning` /
+    `ok` / `unknown` states, and explicit `unpermitted` handling without leaking raw SDK
+    errors or fabricating zero budgets).
+  - Added `get_cost_forecast(as_of, prediction_interval_level=80)` (`ce:GetCostForecast`)
+    explicitly flagged as `estimated: True`, `is_forecast: True` with prediction interval
+    bounds (`lower_bound`, `upper_bound`) and explicit non-invoice notice, distinguishing
+    `unpermitted`, `not_available` (`DataUnavailableException`), and `failed`.
+- **Multi-dimension breakdowns & deterministic idle-resource signals (`backend/services/cost_analyzer.py`, `backend/mcp_server.py`, `backend/docs_generator.py`, `backend/services/jobs.py`):**
+  - Generalized Cost Explorer grouping to support `SERVICE`, `REGION` (`get_cost_by_region`),
+    `USAGE_TYPE` (`get_cost_by_usage_type`), and activated cost-allocation `TAG` keys
+    (`get_cost_by_tag` stripping `<key>$` prefixes and reporting `untagged_amount` and
+    `untagged_percentage`).
+  - Added `analyze_idle_resources(scan_data, sg_usage)` correlating read-only EC2/EBS/SG
+    scans into deterministic `STOPPED_EC2_WITH_ATTACHED_EBS`, `UNATTACHED_EBS_VOLUME`, and
+    `UNATTACHED_SECURITY_GROUP` (excluding VPC `default` SG) signals with explicit
+    operational caveats and `unknown` coverage preservation (never fabricating dollar
+    savings or treating denied scans as zero).
+  - Exposed `get_aws_budgets_status` and `get_finops_idle_signals` MCP tools (registered in
+    `docs_generator.py` and `PRUNABLE_READ_OPERATIONS`), wired optional `tag_key` and
+    `idle_signals` into `estimate_costs` and `get_cost_with_summary`, and documented
+    optional `ce:GetCostForecast` and `budgets:ViewBudget` in `docs/sandbox-acceptance.md`.
+- **Frontend FinOps UI & helpers (`frontend/src/utils/cost.js`, `frontend/src/components/panels/CostPanel.jsx`, `frontend/src/components/Dashboard.jsx`, `frontend/src/api/awsIdentity.js`):**
+  - Added `forecastView`, `budgetsView`, `breakdownView`, and `idleSignalsView` helpers in
+    `cost.js`, bound `get_aws_budgets_status` and `get_finops_idle_signals` to verified AWS
+    identity, and updated `CostPanel` with a month-end forecast tile, AWS Budgets list,
+    `Service`/`Region`/`Usage Type`/`Tag` dimension switcher with cost-allocation tag query
+    input, and Idle Resource Signals section.
+- **Verification (10 December 2026):**
+  - **Backend:** `cd backend && ../.venv/bin/python -m pytest -q` passed
+    (**443 passed, 0 skipped** in 170.58s, including 23/23 tests in `tests/test_costs.py`);
+    `python -m compileall -q` passed.
+  - **Scripts & hygiene:** `.venv/bin/python -m unittest discover -s scripts/tests -v`
+    passed (**14/14**); `git diff --check` passed.
+  - **Frontend:** `npm run lint`, `npm test` (**44/44**), and `npm run build`
+    (**0 warnings**, `64.85 kB` main bundle) all passed.
+- **Remaining v1 release gates:**
+  - Live sandbox AWS acceptance (`P0.3`, specification in `docs/sandbox-acceptance.md`).
+  - Clean-host release rehearsal & v1.0.0 tag (`P1.4`, procedure in `docs/release-checklist.md`).
 
 ## Deterministic remediation playbooks & target-specific post-fix verification (Phase 3.2) — 9 December 2026
 

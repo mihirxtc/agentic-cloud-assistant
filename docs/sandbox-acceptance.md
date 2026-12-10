@@ -88,7 +88,9 @@ credentials in `backend/.env`:
       "Sid": "OptionalCostExplorerReadOnly",
       "Effect": "Allow",
       "Action": [
-        "ce:GetCostAndUsage"
+        "ce:GetCostAndUsage",
+        "ce:GetCostForecast",
+        "budgets:ViewBudget"
       ],
       "Resource": "*"
     },

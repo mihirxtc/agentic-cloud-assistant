@@ -38,6 +38,8 @@ PRUNABLE_READ_OPERATIONS = frozenset({
     'run_security_analysis_with_summary',
     'estimate_costs',
     'get_cost_with_summary',
+    'get_aws_budgets_status',
+    'get_finops_idle_signals',
     'generate_terraform_hcl',
     'generate_terraform_from_request',
     'agent_run',

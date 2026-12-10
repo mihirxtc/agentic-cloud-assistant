@@ -21,6 +21,8 @@ test('verification establishes an account and injects it into every AWS request'
   assert.deepEqual(aws.withAwsIdentity('verify_remediation', { execution_id: 'exec-1' }), {
     execution_id: 'exec-1', aws_region: identity.region, expected_account_id: identity.account_id,
   })
+  assert.equal(aws.withAwsIdentity('get_aws_budgets_status', {}).region, identity.region)
+  assert.equal(aws.withAwsIdentity('get_finops_idle_signals', {}).region, identity.region)
 })
 
 test('unverified actions and different regions are rejected; local rejection and RAG still work', async (t) => {
