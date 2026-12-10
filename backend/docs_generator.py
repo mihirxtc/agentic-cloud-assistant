@@ -41,6 +41,8 @@ _TOOL_GROUPS: dict[str, str] = {
     "set_finding_state":                  "Security",
     "estimate_costs":                     "Cost",
     "get_cost_with_summary":              "Cost",
+    "get_aws_budgets_status":             "Cost",
+    "get_finops_idle_signals":            "Cost",
     "generate_terraform_hcl":             "Terraform",
     "generate_terraform_from_request":    "Terraform",
     "validate_terraform_plan":            "Terraform",

@@ -45,6 +45,8 @@ from services.aws_scanner import (
     scan_sg_usage,
 )
 from services.cost_analyzer import (
+    analyze_idle_resources,
+    get_budgets_status,
     get_cost_report,
 )
 from services.execution_service import (
@@ -311,12 +313,39 @@ async def run_security_analysis_with_summary(
 @mcp.tool()
 @aws_operation('region')
 @durable
-def estimate_costs(region: str = "", time_period_days: int = 30, expected_account_id: str = "") -> dict:
-    """Retrieve AWS spend data and detect cost anomalies via Cost Explorer."""
+def estimate_costs(
+    region: str = "",
+    time_period_days: int = 30,
+    tag_key: str = "",
+    expected_account_id: str = "",
+) -> dict:
+    """Retrieve AWS spend data, budgets, forecast, and breakdowns via Cost Explorer."""
     if not isinstance(time_period_days, int) or not 1 <= time_period_days <= 365:
         raise ValueError('time_period_days must be between 1 and 365')
     # Legacy parameter requests an approximate calendar history horizon, rounded up.
-    return get_cost_report(months=max(2, min(12, (time_period_days + 29) // 30)))
+    months = max(2, min(12, (time_period_days + 29) // 30))
+    return get_cost_report(months=months, tag_key=tag_key) if tag_key else get_cost_report(months=months)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def get_aws_budgets_status(region: str = "", expected_account_id: str = "") -> dict:
+    """Retrieve account-level AWS Budgets status without incurring Cost Explorer query charges."""
+    return get_budgets_status()
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def get_finops_idle_signals(region: str = "", expected_account_id: str = "") -> dict:
+    """Correlate deterministic idle-resource signals from read-only EC2, EBS, and SG scans."""
+    active_region = get_connection().region
+    progress('Scanning EC2, EBS, and SG usage for idle signals')
+    ec2_data = scan_ec2(region=active_region)
+    ebs_data = scan_ebs(region=active_region)
+    sg_usage = scan_sg_usage(region=active_region)
+    return analyze_idle_resources({'ec2': ec2_data, 'ebs': ebs_data}, sg_usage=sg_usage)
 
 
 @mcp.tool()
@@ -327,19 +356,36 @@ async def get_cost_with_summary(
     model: str = "groq",
     api_key: str = "",
     ollama_model_name: str = DEFAULT_MODEL,
+    tag_key: str = "",
+    include_idle_signals: bool = True,
     expected_account_id: str = "",
 ) -> dict:
-    """Retrieve AWS cost data and generate an LLM cost-optimisation summary."""
-    report = get_cost_report(months=3)
+    """Retrieve AWS cost, budgets, forecast, breakdowns, idle signals, and an LLM summary."""
+    report = get_cost_report(months=3, tag_key=tag_key) if tag_key else get_cost_report(months=3)
+    if include_idle_signals:
+        try:
+            active_region = getattr(get_connection(), 'region', '') or region
+            progress('Correlating deterministic idle-resource signals')
+            ec2_data = scan_ec2(region=active_region)
+            ebs_data = scan_ebs(region=active_region)
+            sg_usage = scan_sg_usage(region=active_region)
+            idle = analyze_idle_resources({'ec2': ec2_data, 'ebs': ebs_data}, sg_usage=sg_usage)
+        except Exception:
+            idle = analyze_idle_resources({}, sg_usage=None)
+        report['idle_signals'] = idle
+        if isinstance(report.get('coverage'), dict):
+            report['coverage']['idle_signals'] = idle['status']
     report['llm_summary'] = ('Billing data is incomplete or unavailable. Review the reported periods and errors.'
                              if report['status'] != 'complete' else 'Completed billing periods and month-to-date spend are shown separately.')
     # Do not ask a model to invent conclusions from failed/empty billing responses.
     if report['status'] == 'complete':
         summary_prompt = (
-            'Summarise this AWS billing report within its reported scope. '
+            'Summarise this AWS FinOps report within its reported scope. '
             'Month-to-date is partial; only comparison contains a valid completed-month percentage. '
+            'Forecast values are AWS estimates with prediction intervals, never invoiced spend. '
             'Costs may be estimated and UnblendedCost does not establish a final invoice. '
-            'Do not infer usage causes from service totals alone.\n' + json.dumps(report, default=str)
+            'Do not fabricate dollar savings for idle-resource signals or infer usage causes from service totals alone.\n'
+            + json.dumps(report, default=str)
         )
         try:
             progress('Generating cost summary')

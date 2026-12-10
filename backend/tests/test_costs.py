@@ -130,3 +130,216 @@ def test_model_failure_preserves_billing_results(environment, monkeypatch):
     server.prompt_llm.reset_mock()
     result = asyncio.run(server.get_cost_with_summary(region='eu-west-1'))
     server.prompt_llm.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# Phase 3.3: AWS Budgets, Cost Forecast, Breakdowns & Idle-Resource Signals
+# ---------------------------------------------------------------------------
+
+def _client_error(code):
+    from botocore.exceptions import ClientError
+    return ClientError({'Error': {'Code': code, 'Message': 'sensitive billing detail'}}, 'BillingOp')
+
+
+def test_cost_forecast_parses_bounds_and_marks_estimate(ce):
+    ce.get_cost_forecast.return_value = {
+        'Total': {'Amount': '45.678', 'Unit': 'USD'},
+        'ForecastResultsByTime': [{
+            'MeanValue': '45.678',
+            'PredictionIntervalLowerBound': '38.10',
+            'PredictionIntervalUpperBound': '54.25',
+        }],
+    }
+    res = cost.get_cost_forecast(date(2026, 11, 10), prediction_interval_level=80)
+    assert res['status'] == 'complete'
+    assert res['amount'] == 45.68
+    assert res['currency'] == 'USD'
+    assert res['lower_bound'] == 38.1
+    assert res['upper_bound'] == 54.25
+    assert res['estimated'] is True and res['is_forecast'] is True
+    assert 'not invoiced' in res['note']
+    assert ce.get_cost_forecast.call_args.kwargs['TimePeriod'] == {'Start': '2026-11-10', 'End': '2026-12-01'}
+
+    ce.get_cost_forecast.side_effect = _client_error('AccessDeniedException')
+    denied = cost.get_cost_forecast(date(2026, 11, 10))
+    assert denied['status'] == 'unpermitted' and denied['amount'] is None
+    assert 'sensitive' not in str(denied)
+
+    ce.get_cost_forecast.side_effect = _client_error('DataUnavailableException')
+    unavail = cost.get_cost_forecast(date(2026, 11, 10))
+    assert unavail['status'] == 'not_available' and unavail['amount'] is None
+
+    ce.get_cost_forecast.side_effect = None
+    ce.get_cost_forecast.return_value = {'Total': {'Amount': 'NaN', 'Unit': 'USD'}}
+    invalid = cost.get_cost_forecast(date(2026, 11, 10))
+    assert invalid['status'] == 'failed' and invalid['amount'] is None
+
+
+def test_budgets_status_handles_states_pagination_and_unpermitted(monkeypatch):
+    budgets_client = Mock()
+    monkeypatch.setattr(
+        cost,
+        'get_connection',
+        lambda: SimpleNamespace(account_id='111111111111', client=lambda name, **kw: budgets_client),
+    )
+    budgets_client.describe_budgets.side_effect = [
+        {
+            'Budgets': [
+                {
+                    'BudgetName': 'sandbox-cap',
+                    'BudgetType': 'COST',
+                    'TimeUnit': 'MONTHLY',
+                    'BudgetLimit': {'Amount': '10', 'Unit': 'USD'},
+                    'CalculatedSpend': {
+                        'ActualSpend': {'Amount': '12.5', 'Unit': 'USD'},
+                        'ForecastedSpend': {'Amount': '15', 'Unit': 'USD'},
+                    },
+                },
+                {
+                    'BudgetName': 'dev-warn',
+                    'BudgetType': 'COST',
+                    'TimeUnit': 'MONTHLY',
+                    'BudgetLimit': {'Amount': '100', 'Unit': 'USD'},
+                    'CalculatedSpend': {
+                        'ActualSpend': {'Amount': '60', 'Unit': 'USD'},
+                        'ForecastedSpend': {'Amount': '110', 'Unit': 'USD'},
+                    },
+                },
+            ],
+            'NextToken': 'page-2',
+        },
+        {
+            'Budgets': [
+                {
+                    'BudgetName': 'healthy-budget',
+                    'BudgetType': 'COST',
+                    'TimeUnit': 'MONTHLY',
+                    'BudgetLimit': {'Amount': '50', 'Unit': 'USD'},
+                    'CalculatedSpend': {'ActualSpend': {'Amount': '10', 'Unit': 'USD'}},
+                }
+            ]
+        },
+    ]
+    res = cost.get_budgets_status()
+    assert res['status'] == 'complete'
+    assert res['exceeded_count'] == 1
+    assert res['warning_count'] == 1
+    assert [b['name'] for b in res['items']] == ['sandbox-cap', 'dev-warn', 'healthy-budget']
+    assert [b['state'] for b in res['items']] == ['exceeded', 'forecast_exceeded', 'ok']
+    assert res['items'][0]['actual_percentage'] == 125.0
+
+    # AccessDenied -> unpermitted (never fake empty)
+    budgets_client.describe_budgets.side_effect = _client_error('AccessDeniedException')
+    denied = cost.get_budgets_status()
+    assert denied['status'] == 'unpermitted' and denied['items'] == []
+    assert 'sensitive' not in str(denied)
+
+    # NotFoundException -> complete empty
+    budgets_client.describe_budgets.side_effect = _client_error('NotFoundException')
+    empty = cost.get_budgets_status()
+    assert empty['status'] == 'complete' and empty['items'] == []
+
+
+def test_region_usage_type_and_tag_attribution_breakdowns(ce):
+    ce.get_cost_and_usage.return_value = {
+        'ResultsByTime': [{
+            'TimePeriod': {'Start': '2026-11-01', 'End': '2026-11-10'},
+            'Estimated': True,
+            'Groups': [
+                {'Keys': ['eu-west-1'], 'Metrics': {'UnblendedCost': {'Amount': '18.25', 'Unit': 'USD'}}},
+                {'Keys': ['us-east-1'], 'Metrics': {'UnblendedCost': {'Amount': '4.50', 'Unit': 'USD'}}},
+            ],
+        }]
+    }
+    by_region = cost.get_cost_by_region(date(2026, 11, 10))
+    assert by_region['status'] == 'complete'
+    assert [r['region'] for r in by_region['items']] == ['eu-west-1', 'us-east-1']
+
+    ce.get_cost_and_usage.return_value = {
+        'ResultsByTime': [{
+            'TimePeriod': {'Start': '2026-11-01', 'End': '2026-11-10'},
+            'Estimated': True,
+            'Groups': [
+                {'Keys': ['EUW1-EBS:VolumeUsage.gp3'], 'Metrics': {'UnblendedCost': {'Amount': '6.00', 'Unit': 'USD'}}},
+            ],
+        }]
+    }
+    by_usage = cost.get_cost_by_usage_type(date(2026, 11, 10))
+    assert by_usage['status'] == 'complete'
+    assert by_usage['items'][0]['usage_type'] == 'EUW1-EBS:VolumeUsage.gp3'
+
+    # Tag breakdown strips 'Environment$' prefix and calculates untagged percentage
+    ce.get_cost_and_usage.return_value = {
+        'ResultsByTime': [{
+            'TimePeriod': {'Start': '2026-11-01', 'End': '2026-11-10'},
+            'Estimated': True,
+            'Groups': [
+                {'Keys': ['Environment$prod'], 'Metrics': {'UnblendedCost': {'Amount': '30.00', 'Unit': 'USD'}}},
+                {'Keys': ['Environment$'], 'Metrics': {'UnblendedCost': {'Amount': '10.00', 'Unit': 'USD'}}},
+            ],
+        }]
+    }
+    by_tag = cost.get_cost_by_tag('Environment', date(2026, 11, 10))
+    assert by_tag['status'] == 'complete'
+    assert by_tag['tag_key'] == 'Environment'
+    assert by_tag['untagged_amount'] == 10.0
+    assert by_tag['untagged_percentage'] == 25.0
+    assert [t['tag_value'] for t in by_tag['items']] == ['prod', '(untagged)']
+
+    with pytest.raises(ValueError, match='Invalid cost-allocation tag key'):
+        cost.get_cost_by_tag('bad\nkey', date(2026, 11, 10))
+
+
+def test_analyze_idle_resources_correlates_signals_and_preserves_unknown_coverage():
+    scan_data = {
+        'ec2': {
+            'status': 'ok',
+            'coverage': 'complete',
+            'inventory_complete': True,
+            'instances': [
+                {'id': 'i-stopped1', 'name': 'old-worker', 'type': 't3.micro', 'state': 'stopped'},
+                {'id': 'i-running1', 'name': 'web', 'type': 't3.small', 'state': 'running'},
+            ],
+        },
+        'ebs': {
+            'status': 'ok',
+            'coverage': 'complete',
+            'inventory_complete': True,
+            'volumes': [
+                {'id': 'vol-att1', 'size_gb': 30, 'volume_type': 'gp3', 'state': 'in-use',
+                 'attachments': [{'instance_id': 'i-stopped1'}]},
+                {'id': 'vol-att2', 'size_gb': 20, 'volume_type': 'gp3', 'state': 'in-use',
+                 'attachments': [{'instance_id': 'i-running1'}]},
+                {'id': 'vol-orphan', 'name': 'leftover', 'size_gb': 50, 'volume_type': 'gp3',
+                 'state': 'available', 'availability_zone': 'eu-west-1a', 'attachments': []},
+            ],
+        },
+    }
+    sg_usage = {
+        'status': 'ok',
+        'coverage': 'complete',
+        'security_groups': [
+            {'id': 'sg-default', 'name': 'default'},
+            {'id': 'sg-orphan1', 'name': 'old-temp-sg'},
+        ],
+        'unused_sg_ids': ['sg-default', 'sg-orphan1'],
+    }
+    res = cost.analyze_idle_resources(scan_data, sg_usage=sg_usage)
+    assert res['status'] == 'complete'
+    assert res['counts'] == {
+        'stopped_ec2_with_ebs': 1,
+        'unattached_ebs_volumes': 1,
+        'unattached_ebs_total_gb': 50,
+        'unattached_security_groups': 1,
+    }
+    signal_types = [s['signal_type'] for s in res['signals']]
+    assert signal_types == ['STOPPED_EC2_WITH_ATTACHED_EBS', 'UNATTACHED_EBS_VOLUME', 'UNATTACHED_SECURITY_GROUP']
+    assert 'sg-default' not in res['signals'][2]['details']['sg_ids']
+
+    # Denied/failed scans must stay unknown (None), never 0
+    denied = cost.analyze_idle_resources(
+        {'ec2': {'status': 'error', 'coverage': 'failed'}, 'ebs': {'status': 'error', 'coverage': 'failed'}},
+        sg_usage={'status': 'error', 'coverage': 'failed', 'unused_sg_ids': None},
+    )
+    assert denied['status'] == 'not_available'
+    assert all(v is None for v in denied['counts'].values())
