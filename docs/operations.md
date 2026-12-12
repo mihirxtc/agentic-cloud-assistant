@@ -1243,7 +1243,7 @@ remediation errors without echoing credentials.
 
 1. Clone the exact tagged release commit and pin `ACA_RELEASE_VERSION`:
    ```bash
-   export ACA_RELEASE_VERSION=v0.10.0-rc1
+   export ACA_RELEASE_VERSION=v1.0.0
    cp backend/.env.example backend/.env && chmod 600 backend/.env
    cp backend/runner/config.example.json backend/runner/config.json && chmod 600 backend/runner/config.json
    ```
