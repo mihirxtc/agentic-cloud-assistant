@@ -2,7 +2,7 @@
 #
 # Usage:
 #   export ACA_DOMAIN=aca.example.com
-#   export ACA_RELEASE_VERSION=v0.10.0-rc1
+#   export ACA_RELEASE_VERSION=v1.0.0
 #   # In backend/.env set:
 #   #   ACA_ALLOWED_ORIGINS=https://aca.example.com
 #   #   ACA_COOKIE_SECURE=true

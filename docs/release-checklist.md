@@ -22,7 +22,7 @@ single-AWS-account deployment).
 | PDF ingestion | `pypdf==7.3.0` |
 | Terraform job container | Terraform `1.17.1`, `hashicorp/aws=5.100.0`, `hashicorp/random=3.7.2`, `hashicorp/tls=4.1.0` (`backend/runner/Dockerfile.job`) |
 | HTTPS reverse proxy overlay | `caddy:2.10.2-alpine` (`docker-compose.https.example.yml`) |
-| Frontend build | React + Vite 8 (`59.13 kB` main bundle, lazy-loaded panels) |
+| Frontend build | React + Vite 8 (`64.85 kB` main bundle, lazy-loaded panels, 0 warnings) |
 
 ---
 
@@ -121,10 +121,12 @@ git push origin v1.0.0
   - VPCs (`DEFAULT_VPC_IN_USE`)
   - RDS (`RDS_INSTANCE_PUBLIC`, `RDS_SNAPSHOT_PUBLIC` for manual DB snapshots; Aurora cluster snapshots are not assessed)
   - CloudTrail (`CLOUDTRAIL_NOT_MULTI_REGION` inspecting active multi-region trails; event selectors and organization trails are not assessed)
-  - Cost Explorer (`GetCostAndUsage` UTC month-to-date and completed-month comparison; estimated UnblendedCost, not final invoices)
+  - Cost Explorer & FinOps (`GetCostAndUsage` UTC month-to-date and completed-month comparison; optional `GetCostForecast` explicitly marked as AWS estimate + prediction interval; optional AWS Budgets via `budgets:ViewBudget`; `SERVICE`/`REGION`/`USAGE_TYPE`/cost-allocation `TAG` breakdowns; deterministic idle-resource signals correlated from EC2/EBS/SG scans with explicit caveats)
   - Durable content-addressed `finding_id`s (`fnd_<sha256[:16]>`) and SQLite `finding_states` supporting operator acknowledgement/suppression with reason and optional expiry.
-- **Guarded remediation & Terraform runner:**
-  - Direct EC2 public ingress revocation (`revoke_open_ingress_rule`) with exact drift detection before mutation.
+- **Guarded remediation, deterministic playbooks & Terraform runner:**
+  - 5 deterministic, policy-validated remediation playbooks (`sg_revoke_public_ingress`, `sg_restrict_to_admin_cidrs`, `s3_harden_bucket`, `vpc_create_private_network`, `sg_create_restricted_terraform`) exposed via `list_remediation_playbooks` / `propose_remediation_playbook` and preferred by `agent_run` before LLM fallback.
+  - Direct EC2 public ingress revocation (`revoke_open_ingress_rule`) and admin-CIDR restriction (`sg_restrict`) with exact drift detection before mutation.
+  - Target-specific post-fix verification (`verify_remediation(execution_id)`) re-inspecting only the remediated resource (`verified_fixed` / `still_vulnerable` / `verification_incomplete`), refusing to mark uncertain/failed/unlinked executions as fixed.
   - Isolated non-root Docker Terraform runner (`runner/policy.py` allowlist): private S3 buckets (with mandatory Public Access Block, versioning, AES256 encryption), VPCs, private subnets, security groups, bounded EC2 instances, key pairs, `random_id`, and RSA-4096 `tls_private_key.ssh`.
   - All mutations require explicit human review, SHA-256 `approval_digest`, target locks, one-shot runner ledger enforcement, and separate destroy plans.
 - **Knowledge Base & Evidence Export:**
