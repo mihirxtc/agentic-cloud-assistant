@@ -191,7 +191,7 @@ def test_browser_scan_review_apply_reconnect_and_rescan(workflow):
         assert after['health_score']['value'] == 100
         assert 'does not establish' in after['llm_summary']
         assert restarted.action_events(proposal['execution_id'])[0]['actor'] == {
-            'operator': 'operator', 'kind': 'session'}
+            'operator': 'operator', 'kind': 'session', 'role': 'admin'}
         assert client.post('/auth/logout').status_code == 200
         assert client.get('/jobs/' + descriptor['job_id']).status_code == 401
 

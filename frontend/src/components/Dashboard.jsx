@@ -27,9 +27,9 @@ function PanelFallback() {
 
 const AUTO_REFRESH_MS = 90_000 // re-scan every 90 s once data is loaded
 
-export default function Dashboard({ onOpenSettings }) {
+export default function Dashboard({ onOpenSettings, onOpenUsers }) {
   const { keys, serverConfig, awsIdentity, awsIdentityError, awsIdentityLoading, refreshAwsIdentity } = useApiKeys()
-  const { logout } = useAuth()
+  const { logout, username, role, canAdmin } = useAuth()
 
   const [infra,           setInfra]           = useState(null)
   const [infraLoading,    setInfraLoading]    = useState(false)
@@ -170,10 +170,14 @@ export default function Dashboard({ onOpenSettings }) {
       <Topbar
         securityScore={securityScore}
         onOpenSettings={onOpenSettings}
+        onOpenUsers={onOpenUsers}
         onLogout={async () => { try { await logout() } catch (error) { toast.error(error.message) } }}
         region={keys.region || 'us-east-1'}
         hasKeys={hasKeys}
         awsIdentity={awsIdentity}
+        username={username}
+        role={role}
+        canAdmin={canAdmin}
       />
       <div role="status" style={{ padding: '12px 24px', color: 'var(--text-secondary)', fontSize: 12 }}>
         {awsIdentityLoading ? 'Verifying AWS account…' : awsIdentityError || (awsIdentity

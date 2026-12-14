@@ -6,6 +6,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 import sqlite3
 import tempfile
@@ -54,9 +56,9 @@ class ExecutionStore:
             with self._connection() as connection:
                 os.chmod(self.path, 0o600)
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1, 2, 3, 4, 5, 6):
+                if version not in (0, 1, 2, 3, 4, 5, 6, 7):
                     raise RuntimeError("Unsupported application database schema")
-                if version in (1, 2, 3, 4, 5):
+                if version in (1, 2, 3, 4, 5, 6):
                     backups = self.data_dir / "backups"
                     backups.mkdir(exist_ok=True, mode=0o700)
                     backup = backups / f"schema-v{version}-{uuid.uuid4().hex}.sqlite3"
@@ -75,7 +77,61 @@ class ExecutionStore:
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS sessions "
                     "(token_hash TEXT PRIMARY KEY, csrf_token TEXT NOT NULL, "
-                    "operator TEXT NOT NULL, config_tag TEXT NOT NULL, expires REAL NOT NULL)"
+                    "operator TEXT NOT NULL, config_tag TEXT NOT NULL, expires REAL NOT NULL, "
+                    "role TEXT NOT NULL DEFAULT 'admin', auth_source TEXT NOT NULL DEFAULT 'env')"
+                )
+                session_cols = {
+                    row[1] for row in connection.execute("PRAGMA table_info(sessions)").fetchall()
+                }
+                if "role" not in session_cols:
+                    connection.execute("ALTER TABLE sessions ADD COLUMN role TEXT NOT NULL DEFAULT 'admin'")
+                if "auth_source" not in session_cols:
+                    connection.execute("ALTER TABLE sessions ADD COLUMN auth_source TEXT NOT NULL DEFAULT 'env'")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS users ("
+                    "username TEXT PRIMARY KEY, "
+                    "role TEXT NOT NULL, "
+                    "auth_source TEXT NOT NULL DEFAULT 'local', "
+                    "password_hash TEXT NOT NULL DEFAULT '', "
+                    "oidc_issuer TEXT NOT NULL DEFAULT '', "
+                    "oidc_sub TEXT NOT NULL DEFAULT '', "
+                    "email TEXT NOT NULL DEFAULT '', "
+                    "display_name TEXT NOT NULL DEFAULT '', "
+                    "credential_tag TEXT NOT NULL, "
+                    "disabled INTEGER NOT NULL DEFAULT 0, "
+                    "created_at TEXT NOT NULL, "
+                    "updated_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS users_oidc_identity "
+                    "ON users(oidc_issuer, oidc_sub) WHERE oidc_sub != ''"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS audit_events ("
+                    "sequence INTEGER PRIMARY KEY AUTOINCREMENT, "
+                    "recorded_at TEXT NOT NULL, "
+                    "actor TEXT NOT NULL, "
+                    "actor_role TEXT NOT NULL, "
+                    "actor_kind TEXT NOT NULL, "
+                    "event_type TEXT NOT NULL, "
+                    "resource TEXT NOT NULL DEFAULT '', "
+                    "outcome TEXT NOT NULL, "
+                    "detail TEXT NOT NULL DEFAULT '')"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS audit_events_actor ON audit_events(actor, recorded_at)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS audit_events_type ON audit_events(event_type, recorded_at)"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS oidc_states ("
+                    "state_hash TEXT PRIMARY KEY, "
+                    "binding_hash TEXT NOT NULL, "
+                    "nonce TEXT NOT NULL, "
+                    "code_verifier TEXT NOT NULL, "
+                    "redirect_after TEXT NOT NULL DEFAULT '/', "
+                    "expires REAL NOT NULL)"
                 )
                 connection.execute(
                     "CREATE TABLE IF NOT EXISTS login_attempts "
@@ -122,7 +178,7 @@ class ExecutionStore:
                         if entry['status'] == 'applying':
                             entry['status'] = 'uncertain'
                         connection.execute('UPDATE executions SET payload=? WHERE execution_id=?', (json.dumps(entry), entry['execution_id']))
-                connection.execute("PRAGMA user_version = 6")
+                connection.execute("PRAGMA user_version = 7")
                 if not connection.execute(
                     "SELECT 1 FROM metadata WHERE key = 'legacy_history_imported'"
                 ).fetchone():
@@ -223,6 +279,12 @@ class ExecutionStore:
 
     def create_action(self, entry, request_key="", request_hash="", reserve=False):
         self.initialize()
+        from services.action_identity import actor
+        who = actor.get() if isinstance(actor.get(), dict) else {}
+        if not entry.get("proposed_by"):
+            entry["proposed_by"] = str(who.get("operator") or "")
+        if not entry.get("proposed_by_role") and who.get("role"):
+            entry["proposed_by_role"] = str(who.get("role"))
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if request_key:
@@ -258,8 +320,22 @@ class ExecutionStore:
             connection.commit()
         return entry
 
-    def claim_action(self, execution_id, approved, digest, request_key, request_hash, job=None):
+    def claim_action(
+        self,
+        execution_id,
+        approved,
+        digest,
+        request_key,
+        request_hash,
+        job=None,
+        *,
+        require_distinct_approver: bool = False,
+    ):
         self.initialize()
+        from services.action_identity import actor
+        who = actor.get() if isinstance(actor.get(), dict) else {}
+        current_operator = str(who.get("operator") or "").strip()
+        distinct_denied_detail = None
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             old = connection.execute("SELECT request_hash, execution_id FROM action_requests WHERE request_key = ?", (request_key,)).fetchone()
@@ -276,23 +352,51 @@ class ExecutionStore:
                 raise ValueError("Action is not awaiting approval; do not retry mutations automatically")
             if approved and (not entry.get("approval_digest") or entry["approval_digest"] != digest):
                 raise ValueError("Approval must match the reviewed digest; legacy actions require a new proposal")
-            if approved:
-                self._lock_action(connection, entry)
-                identity = entry['aws_identity']
-                connection.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
-                                   (f"cache_revision:{identity['partition']}:{identity['account_id']}", uuid.uuid4().hex))
-            if job is not None:
-                from services.jobs import Jobs
-                job['execution_id'] = execution_id
-                Jobs.insert(connection, job)
-                entry['job_id'] = job['job_id']
-            entry.update(status="applying" if approved else "rejected", decision_key=request_key,
-                         approved_at=datetime.now(timezone.utc).isoformat() if approved else None)
-            connection.execute("INSERT INTO action_requests VALUES (?, ?, ?)", (request_key, request_hash, execution_id))
-            self._save_action(connection, entry, "awaiting_approval")
-            if not approved:
-                connection.execute("DELETE FROM action_locks WHERE execution_id = ?", (execution_id,))
-            connection.commit()
+            if approved and require_distinct_approver:
+                proposer = str(entry.get("proposed_by") or "").strip()
+                if not proposer:
+                    ev_row = connection.execute(
+                        "SELECT payload FROM action_events WHERE execution_id = ? ORDER BY sequence LIMIT 1",
+                        (execution_id,),
+                    ).fetchone()
+                    if ev_row:
+                        ev = json.loads(ev_row[0])
+                        ev_actor = ev.get("actor") if isinstance(ev.get("actor"), dict) else {}
+                        proposer = str(ev_actor.get("operator") or "").strip()
+                if not proposer or not current_operator or proposer.lower() == current_operator.lower():
+                    distinct_denied_detail = f"proposer={proposer or 'unknown'}"
+                    connection.rollback()
+            if distinct_denied_detail is None:
+                if approved:
+                    self._lock_action(connection, entry)
+                    identity = entry['aws_identity']
+                    connection.execute("INSERT OR REPLACE INTO metadata VALUES (?, ?)",
+                                       (f"cache_revision:{identity['partition']}:{identity['account_id']}", uuid.uuid4().hex))
+                if job is not None:
+                    from services.jobs import Jobs
+                    job['execution_id'] = execution_id
+                    Jobs.insert(connection, job)
+                    entry['job_id'] = job['job_id']
+                actor_stamp = {"approved_by": current_operator} if approved else {"rejected_by": current_operator}
+                entry.update(status="applying" if approved else "rejected", decision_key=request_key,
+                             approved_at=datetime.now(timezone.utc).isoformat() if approved else None,
+                             **actor_stamp)
+                connection.execute("INSERT INTO action_requests VALUES (?, ?, ?)", (request_key, request_hash, execution_id))
+                self._save_action(connection, entry, "awaiting_approval")
+                if not approved:
+                    connection.execute("DELETE FROM action_locks WHERE execution_id = ?", (execution_id,))
+                connection.commit()
+        if distinct_denied_detail is not None:
+            self.record_audit_event(
+                "distinct_approver_denied",
+                outcome="denied",
+                actor_name=current_operator or "unknown",
+                actor_role=str(who.get("role") or "unknown"),
+                actor_kind=str(who.get("kind") or "unknown"),
+                resource=f"execution:{execution_id}",
+                detail=distinct_denied_detail,
+            )
+            raise PermissionError("Two-person approval is enabled: the approver must be a different user than the proposer")
         return entry, True
 
     def finish_action(self, execution_id, status, updates):
@@ -432,32 +536,543 @@ class ExecutionStore:
             connection.execute("INSERT OR REPLACE INTO metadata VALUES ('readiness_probe', 'ok')")
             connection.rollback()
 
-    def create_session(self, token_hash, csrf_token, operator, config_tag, expires, now, previous_hash=None):
+    def create_session(
+        self,
+        token_hash,
+        csrf_token,
+        operator,
+        config_tag,
+        expires,
+        now,
+        previous_hash=None,
+        *,
+        role="admin",
+        auth_source="env",
+    ):
         self.initialize()
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
             if previous_hash:
                 connection.execute("DELETE FROM sessions WHERE token_hash = ?", (previous_hash,))
-            connection.execute("INSERT INTO sessions VALUES (?, ?, ?, ?, ?)",
-                               (token_hash, csrf_token, operator, config_tag, expires))
+            connection.execute(
+                "INSERT INTO sessions (token_hash, csrf_token, operator, config_tag, expires, role, auth_source) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (token_hash, csrf_token, operator, config_tag, expires, role, auth_source),
+            )
             connection.commit()
 
     def session(self, token_hash, config_tag, now):
         self.initialize()
         with self._connection() as connection:
             row = connection.execute(
-                "SELECT operator, csrf_token, expires FROM sessions "
-                "WHERE token_hash = ? AND config_tag = ? AND expires > ?",
-                (token_hash, config_tag, now),
+                "SELECT operator, csrf_token, expires, config_tag, role, auth_source FROM sessions "
+                "WHERE token_hash = ? AND expires > ?",
+                (token_hash, now),
             ).fetchone()
-        return {"operator": row[0], "csrf_token": row[1], "expires": row[2]} if row else None
+            if not row:
+                return None
+            operator, csrf_token, expires, stored_tag, stored_role, auth_source = row
+            if auth_source == "env":
+                if not config_tag or not secrets.compare_digest(stored_tag, config_tag):
+                    return None
+                return {
+                    "operator": operator,
+                    "csrf_token": csrf_token,
+                    "expires": expires,
+                    "role": stored_role or "admin",
+                    "auth_source": "env",
+                }
+            user_row = connection.execute(
+                "SELECT role, credential_tag, disabled FROM users WHERE username = ? AND auth_source = ?",
+                (operator, auth_source),
+            ).fetchone()
+            if not user_row or user_row[2]:
+                return None
+            live_role, live_tag, _ = user_row
+            if not secrets.compare_digest(stored_tag, live_tag):
+                return None
+            return {
+                "operator": operator,
+                "csrf_token": csrf_token,
+                "expires": expires,
+                "role": live_role,
+                "auth_source": auth_source,
+            }
 
     def delete_session(self, token_hash):
         self.initialize()
         with self._connection() as connection:
             connection.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
             connection.commit()
+
+    def delete_user_sessions(self, username: str) -> int:
+        self.initialize()
+        with self._connection() as connection:
+            cursor = connection.execute("DELETE FROM sessions WHERE operator = ?", (username,))
+            connection.commit()
+            return cursor.rowcount
+
+    # ── Multi-user RBAC & OIDC storage (Schema v7) ──────────────────────────────
+
+    _USERNAME_RE = re.compile(r"^[A-Za-z0-9._@-]{1,128}$")
+
+    @classmethod
+    def _validate_username(cls, username: str) -> str:
+        clean = (username or "").strip() if isinstance(username, str) else ""
+        if not cls._USERNAME_RE.fullmatch(clean):
+            raise ValueError("Username must be 1-128 characters using letters, digits, '.', '_', '@', or '-'")
+        return clean
+
+    @staticmethod
+    def _new_credential_tag(username: str, secret_material: str, role: str) -> str:
+        return hashlib.sha256(f"{username}:{secret_material}:{role}:{uuid.uuid4().hex}".encode()).hexdigest()
+
+    @staticmethod
+    def _user_row_to_dict(row, *, include_secrets: bool = False) -> dict:
+        data = {
+            "username": row[0],
+            "role": row[1],
+            "auth_source": row[2],
+            "oidc_issuer": row[4],
+            "oidc_sub": row[5],
+            "email": row[6],
+            "display_name": row[7],
+            "disabled": bool(row[9]),
+            "created_at": row[10],
+            "updated_at": row[11],
+        }
+        if include_secrets:
+            data["password_hash"] = row[3]
+            data["credential_tag"] = row[8]
+        return data
+
+    def create_user(
+        self,
+        username: str,
+        role: str,
+        *,
+        password_hash: str = "",
+        auth_source: str = "local",
+        oidc_issuer: str = "",
+        oidc_sub: str = "",
+        email: str = "",
+        display_name: str = "",
+        disabled: bool = False,
+    ) -> dict:
+        from services.rbac import normalize_role
+        clean_username = self._validate_username(username)
+        norm_role = normalize_role(role)
+        if auth_source not in ("local", "oidc"):
+            raise ValueError("auth_source must be 'local' or 'oidc'")
+        if auth_source == "local" and not password_hash:
+            raise ValueError("Local user requires a password_hash")
+        if auth_source == "oidc" and (not oidc_issuer.strip() or not oidc_sub.strip()):
+            raise ValueError("OIDC user requires oidc_issuer and oidc_sub")
+        now_iso = datetime.now(timezone.utc).isoformat()
+        cred_tag = self._new_credential_tag(clean_username, password_hash or oidc_sub, norm_role)
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            exists = connection.execute(
+                "SELECT 1 FROM users WHERE username = ?", (clean_username,)
+            ).fetchone()
+            if exists:
+                raise ValueError(f"User '{clean_username}' already exists")
+            connection.execute(
+                "INSERT INTO users "
+                "(username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    clean_username,
+                    norm_role,
+                    auth_source,
+                    password_hash,
+                    oidc_issuer.strip(),
+                    oidc_sub.strip(),
+                    (email or "").strip()[:256],
+                    (display_name or "").strip()[:128],
+                    cred_tag,
+                    1 if disabled else 0,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = connection.execute(
+                "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at "
+                "FROM users WHERE username = ?",
+                (clean_username,),
+            ).fetchone()
+            connection.commit()
+        return self._user_row_to_dict(row)
+
+    def get_user(self, username: str, *, include_secrets: bool = False) -> dict | None:
+        clean = (username or "").strip() if isinstance(username, str) else ""
+        if not clean:
+            return None
+        self.initialize()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at "
+                "FROM users WHERE username = ?",
+                (clean,),
+            ).fetchone()
+        return self._user_row_to_dict(row, include_secrets=include_secrets) if row else None
+
+    def get_user_by_oidc(self, issuer: str, sub: str, *, include_secrets: bool = False) -> dict | None:
+        clean_issuer = (issuer or "").strip()
+        clean_sub = (sub or "").strip()
+        if not clean_issuer or not clean_sub:
+            return None
+        self.initialize()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at "
+                "FROM users WHERE oidc_issuer = ? AND oidc_sub = ?",
+                (clean_issuer, clean_sub),
+            ).fetchone()
+        return self._user_row_to_dict(row, include_secrets=include_secrets) if row else None
+
+    def list_users(self) -> list[dict]:
+        self.initialize()
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at "
+                "FROM users ORDER BY username"
+            ).fetchall()
+        return [self._user_row_to_dict(row) for row in rows]
+
+    def has_active_local_users(self) -> bool:
+        self.initialize()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM users WHERE auth_source = 'local' AND disabled = 0 AND password_hash != '' LIMIT 1"
+            ).fetchone()
+        return row is not None
+
+    def active_admin_count(self) -> int:
+        self.initialize()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0"
+            ).fetchone()
+        return int(row[0]) if row else 0
+
+    def update_user(
+        self,
+        username: str,
+        *,
+        role: str | None = None,
+        password_hash: str | None = None,
+        email: str | None = None,
+        display_name: str | None = None,
+        disabled: bool | None = None,
+        env_admin_active: bool = False,
+    ) -> dict:
+        from services.rbac import normalize_role
+        clean = self._validate_username(username)
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at "
+                "FROM users WHERE username = ?",
+                (clean,),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"User '{clean}' does not exist")
+            new_role = normalize_role(role) if role is not None else row[1]
+            new_disabled = bool(disabled) if disabled is not None else bool(row[9])
+            if row[1] == "admin" and not bool(row[9]) and (new_role != "admin" or new_disabled):
+                other_admins = connection.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND username != ?",
+                    (clean,),
+                ).fetchone()[0]
+                if other_admins == 0 and not env_admin_active:
+                    raise ValueError("Cannot disable or demote the last active admin account")
+            new_pw_hash = row[3]
+            if password_hash is not None:
+                if row[2] != "local":
+                    raise ValueError("Cannot set a local password for an OIDC user")
+                new_pw_hash = password_hash
+            new_email = (email.strip()[:256]) if email is not None else row[6]
+            new_display = (display_name.strip()[:128]) if display_name is not None else row[7]
+            rotate = (
+                new_role != row[1]
+                or new_disabled != bool(row[9])
+                or (password_hash is not None and password_hash != row[3])
+            )
+            new_tag = self._new_credential_tag(clean, new_pw_hash or row[5], new_role) if rotate else row[8]
+            now_iso = datetime.now(timezone.utc).isoformat()
+            connection.execute(
+                "UPDATE users SET role = ?, password_hash = ?, email = ?, display_name = ?, "
+                "credential_tag = ?, disabled = ?, updated_at = ? WHERE username = ?",
+                (new_role, new_pw_hash, new_email, new_display, new_tag, 1 if new_disabled else 0, now_iso, clean),
+            )
+            if rotate:
+                connection.execute("DELETE FROM sessions WHERE operator = ? AND auth_source = ?", (clean, row[2]))
+            updated = connection.execute(
+                "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at "
+                "FROM users WHERE username = ?",
+                (clean,),
+            ).fetchone()
+            connection.commit()
+        return self._user_row_to_dict(updated)
+
+    def delete_user(self, username: str, *, env_admin_active: bool = False) -> bool:
+        clean = self._validate_username(username)
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT role, disabled, auth_source FROM users WHERE username = ?",
+                (clean,),
+            ).fetchone()
+            if not row:
+                return False
+            if row[0] == "admin" and not bool(row[1]):
+                other_admins = connection.execute(
+                    "SELECT COUNT(*) FROM users WHERE role = 'admin' AND disabled = 0 AND username != ?",
+                    (clean,),
+                ).fetchone()[0]
+                if other_admins == 0 and not env_admin_active:
+                    raise ValueError("Cannot delete the last active admin account")
+            connection.execute("DELETE FROM sessions WHERE operator = ? AND auth_source = ?", (clean, row[2]))
+            connection.execute("DELETE FROM users WHERE username = ?", (clean,))
+            connection.commit()
+        return True
+
+    def upsert_oidc_user(
+        self,
+        *,
+        issuer: str,
+        sub: str,
+        preferred_username: str,
+        role: str,
+        email: str = "",
+        display_name: str = "",
+        auto_provision: bool = True,
+    ) -> dict:
+        """Sync or provision an OIDC user; returns user dict including credential_tag."""
+        from services.rbac import normalize_role
+        clean_issuer = (issuer or "").strip()
+        clean_sub = (sub or "").strip()
+        if not clean_issuer or not clean_sub:
+            raise ValueError("OIDC identity requires issuer and subject")
+        norm_role = normalize_role(role)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at "
+                "FROM users WHERE oidc_issuer = ? AND oidc_sub = ?",
+                (clean_issuer, clean_sub),
+            ).fetchone()
+            if row:
+                if row[9]:
+                    raise PermissionError("User account is disabled")
+                new_tag = (
+                    self._new_credential_tag(row[0], clean_sub, norm_role)
+                    if row[1] != norm_role
+                    else row[8]
+                )
+                connection.execute(
+                    "UPDATE users SET role = ?, email = ?, display_name = ?, credential_tag = ?, updated_at = ? "
+                    "WHERE username = ?",
+                    (
+                        norm_role,
+                        (email or row[6]).strip()[:256],
+                        (display_name or row[7]).strip()[:128],
+                        new_tag,
+                        now_iso,
+                        row[0],
+                    ),
+                )
+                if row[1] != norm_role:
+                    connection.execute("DELETE FROM sessions WHERE operator = ? AND auth_source = 'oidc'", (row[0],))
+                updated = connection.execute(
+                    "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                    "email, display_name, credential_tag, disabled, created_at, updated_at "
+                    "FROM users WHERE username = ?",
+                    (row[0],),
+                ).fetchone()
+                connection.commit()
+                return self._user_row_to_dict(updated, include_secrets=True)
+            if not auto_provision:
+                raise PermissionError("OIDC auto-provisioning is disabled; ask an admin to register your account")
+            # Derive a safe unique username
+            raw_candidate = (preferred_username or email or "").strip()
+            sanitized = re.sub(r"[^A-Za-z0-9._@-]+", "_", raw_candidate).strip("._-")[:100]
+            if not sanitized:
+                sanitized = "oidc_" + hashlib.sha256(f"{clean_issuer}:{clean_sub}".encode()).hexdigest()[:12]
+            candidate = sanitized
+            if connection.execute("SELECT 1 FROM users WHERE username = ?", (candidate,)).fetchone():
+                suffix = hashlib.sha256(f"{clean_issuer}:{clean_sub}".encode()).hexdigest()[:8]
+                candidate = f"{sanitized[:115]}-{suffix}"
+            cred_tag = self._new_credential_tag(candidate, clean_sub, norm_role)
+            connection.execute(
+                "INSERT INTO users "
+                "(username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at) "
+                "VALUES (?, ?, 'oidc', '', ?, ?, ?, ?, ?, 0, ?, ?)",
+                (
+                    candidate,
+                    norm_role,
+                    clean_issuer,
+                    clean_sub,
+                    (email or "").strip()[:256],
+                    (display_name or "").strip()[:128],
+                    cred_tag,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            created = connection.execute(
+                "SELECT username, role, auth_source, password_hash, oidc_issuer, oidc_sub, "
+                "email, display_name, credential_tag, disabled, created_at, updated_at "
+                "FROM users WHERE username = ?",
+                (candidate,),
+            ).fetchone()
+            connection.commit()
+            return self._user_row_to_dict(created, include_secrets=True)
+
+    def record_audit_event(
+        self,
+        event_type: str,
+        *,
+        outcome: str,
+        actor_name: str = "",
+        actor_role: str = "",
+        actor_kind: str = "",
+        resource: str = "",
+        detail: str = "",
+    ) -> dict:
+        self.initialize()
+        recorded_at = datetime.now(timezone.utc).isoformat()
+        with self._connection() as connection:
+            cursor = connection.execute(
+                "INSERT INTO audit_events "
+                "(recorded_at, actor, actor_role, actor_kind, event_type, resource, outcome, detail) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    recorded_at,
+                    (actor_name or "unknown")[:128],
+                    (actor_role or "none")[:32],
+                    (actor_kind or "unknown")[:32],
+                    (event_type or "event")[:64],
+                    (resource or "")[:256],
+                    (outcome or "unknown")[:32],
+                    (detail or "")[:500],
+                ),
+            )
+            seq = cursor.lastrowid
+            connection.commit()
+        return {
+            "sequence": seq,
+            "recorded_at": recorded_at,
+            "actor": (actor_name or "unknown")[:128],
+            "actor_role": (actor_role or "none")[:32],
+            "actor_kind": (actor_kind or "unknown")[:32],
+            "event_type": (event_type or "event")[:64],
+            "resource": (resource or "")[:256],
+            "outcome": (outcome or "unknown")[:32],
+            "detail": (detail or "")[:500],
+        }
+
+    def list_audit_events(
+        self,
+        limit: int = 100,
+        *,
+        event_type: str = "",
+        actor_name: str = "",
+    ) -> list[dict]:
+        bounded = max(1, min(int(limit), 500))
+        self.initialize()
+        clauses = []
+        params: list = []
+        if event_type:
+            clauses.append("event_type = ?")
+            params.append(event_type.strip())
+        if actor_name:
+            clauses.append("actor = ?")
+            params.append(actor_name.strip())
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(bounded)
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT sequence, recorded_at, actor, actor_role, actor_kind, event_type, resource, outcome, detail "
+                f"FROM audit_events {where}ORDER BY sequence DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "sequence": r[0],
+                "recorded_at": r[1],
+                "actor": r[2],
+                "actor_role": r[3],
+                "actor_kind": r[4],
+                "event_type": r[5],
+                "resource": r[6],
+                "outcome": r[7],
+                "detail": r[8],
+            }
+            for r in rows
+        ]
+
+    def create_oidc_state(
+        self,
+        state_hash: str,
+        binding_hash: str,
+        nonce: str,
+        code_verifier: str,
+        redirect_after: str,
+        expires: float,
+        now: float,
+    ) -> None:
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM oidc_states WHERE expires <= ?", (now,))
+            connection.execute(
+                "INSERT INTO oidc_states (state_hash, binding_hash, nonce, code_verifier, redirect_after, expires) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (state_hash, binding_hash, nonce, code_verifier, redirect_after, expires),
+            )
+            connection.commit()
+
+    def consume_oidc_state(self, state_hash: str, binding_hash: str, now: float) -> dict | None:
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM oidc_states WHERE expires <= ?", (now,))
+            row = connection.execute(
+                "SELECT binding_hash, nonce, code_verifier, redirect_after, expires "
+                "FROM oidc_states WHERE state_hash = ? AND expires > ?",
+                (state_hash, now),
+            ).fetchone()
+            if not row:
+                connection.commit()
+                return None
+            # Single-use: always delete once looked up.
+            connection.execute("DELETE FROM oidc_states WHERE state_hash = ?", (state_hash,))
+            connection.commit()
+        if not binding_hash or not secrets.compare_digest(row[0], binding_hash):
+            return None
+        return {
+            "nonce": row[1],
+            "code_verifier": row[2],
+            "redirect_after": row[3],
+            "expires": row[4],
+        }
 
     def allow_login_attempt(self, source, now):
         """Atomic rate limits: 10 attempts/source and 60 total per five minutes."""

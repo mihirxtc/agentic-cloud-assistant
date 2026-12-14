@@ -2,6 +2,8 @@ import ActionReview from '../ui/ActionReview'
 import { decisionArgs, actionMessage } from '../../utils/approval'
 import ScanCoverage from '../ui/ScanCoverage'
 import { verificationMessage, targetedVerificationSummary } from '../../utils/assessment'
+import { approvalEligibility } from '../../utils/rbac'
+import { useAuth } from '../../contexts/useAuth'
 import { useState } from 'react'
 import { callTool } from '../../api/mcpClient'
 
@@ -24,6 +26,7 @@ function PhasePill({ phase }) {
 }
 
 export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
+  const { session, canPropose, canApprove } = useAuth()
   const [destroyProposal, setDestroyProposal] = useState(null)
   const [decisionKey] = useState(() => crypto.randomUUID())
   const [phase,        setPhase]        = useState('idle')
@@ -165,7 +168,7 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
           <div>
             <ScanCoverage data={data} />
             <p>{data?.message || data?.llm_summary}</p>
-            <button className="aca-btn-primary" onClick={run}>Run Agent Again</button>
+            <button className="aca-btn-primary" disabled={!canPropose} onClick={run}>Run Agent Again</button>
           </div>
         )}
         {phase === 'idle' && (
@@ -174,7 +177,7 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
               The agent runs a full scan, picks the highest-severity finding, and generates a fix —
               direct AWS API for open port rules, Terraform for everything else. One issue per run.
             </p>
-            <div><button className="aca-btn-primary" onClick={run}>▶ Run Agent</button></div>
+            <div><button className="aca-btn-primary" disabled={!canPropose} title={!canPropose ? 'Operator role required to propose remediations' : undefined} onClick={run}>▶ Run Agent</button></div>
           </div>
         )}
 
@@ -230,10 +233,20 @@ export default function SecurityAgentPanel({ region, model, onApplyComplete }) {
               ⚠ This will modify your live AWS infrastructure.
             </div>
 
-            <div className="aca-row" style={{ gap: 8 }}>
-              <button className="aca-btn-primary" onClick={approve}>Approve & Apply</button>
-              <button className="aca-btn-ghost small" onClick={reject}>Reject</button>
-            </div>
+            {(() => {
+              const eligibility = approvalEligibility(session, data)
+              return (
+                <>
+                  {!eligibility.allowed && (
+                    <div role="note" style={{ color: 'var(--warning)', fontSize: 12 }}>{eligibility.reason}</div>
+                  )}
+                  <div className="aca-row" style={{ gap: 8 }}>
+                    <button className="aca-btn-primary" disabled={!eligibility.allowed} onClick={approve}>Approve &amp; Apply</button>
+                    <button className="aca-btn-ghost small" disabled={!canApprove} onClick={reject}>Reject</button>
+                  </div>
+                </>
+              )
+            })()}
           </div>
         )}
 

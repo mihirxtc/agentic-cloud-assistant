@@ -1,20 +1,28 @@
 """Shared HTTP app factory for Docker, local development, and MCP HTTP startup."""
 
 from contextlib import asynccontextmanager
+import os
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
-import os
 
 from docs_generator import register_mcp_docs_routes
+from services.auth import (
+    AuthConfig,
+    AuthService,
+    AuthenticationMiddleware,
+    password_hash,
+)
+from services.aws_connection import AWSIdentityError, verify_connection
 from services.execution_service import get_key_file
+from services.oidc import OIDCAuthorizationError, OIDCConfig, OIDCError, OIDCService
+from services.rbac import AuthorizationError, permissions_for_role, require_role
 from services.readiness import check_readiness
 from services.storage import get_execution_store
-from services.auth import AuthConfig, AuthService, AuthenticationMiddleware
-from services.aws_connection import verify_connection, AWSIdentityError
 
 
 class LoginInput(BaseModel):
@@ -34,12 +42,39 @@ class FindingStateInput(BaseModel):
     resource_id: str = Field(default="", max_length=256)
 
 
+class CreateUserInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=12, max_length=1024)
+    role: str = Field(min_length=1, max_length=32)
+    email: str = Field(default="", max_length=256)
+    display_name: str = Field(default="", max_length=128)
+
+
+class UpdateUserInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: str | None = Field(default=None, min_length=1, max_length=32)
+    password: str | None = Field(default=None, min_length=12, max_length=1024)
+    email: str | None = Field(default=None, max_length=256)
+    display_name: str | None = Field(default=None, max_length=128)
+    disabled: bool | None = Field(default=None)
+
+
 def create_app():
     import mcp_server as server
 
     mcp_http_app = server.mcp.http_app(path="/")
     store = get_execution_store()
-    auth = AuthService(store, AuthConfig.from_env())
+    auth_config = AuthConfig.from_env()
+    auth = AuthService(store, auth_config)
+    oidc_config = OIDCConfig.from_env(auth_config.origins)
+    oidc = OIDCService(store, oidc_config)
+
+    def _require(min_role: str, resource: str):
+        try:
+            return require_role(min_role, resource=resource, store=store)
+        except AuthorizationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
 
     @asynccontextmanager
     async def lifespan(app):
@@ -53,12 +88,15 @@ def create_app():
         version="2.0.0",
         lifespan=lifespan,
     )
+    app.state.auth_service = auth
+    app.state.oidc_service = oidc
+
     app.add_middleware(AuthenticationMiddleware, auth=auth)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(auth.config.origins),
         allow_credentials=True,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["*"],
         expose_headers=["mcp-session-id"],
     )
@@ -73,27 +111,150 @@ def create_app():
                    for item in error.errors()]
         return JSONResponse({"detail": details}, status_code=422)
 
+    @app.get("/auth/providers", tags=["Authentication"])
+    def auth_providers():
+        current_oidc = app.state.oidc_service
+        return {
+            "local": auth.local_login_enabled(),
+            "oidc": {
+                "enabled": current_oidc.config.enabled,
+                "display_name": current_oidc.config.display_name if current_oidc.config.enabled else "",
+                "login_path": "/auth/oidc/login" if current_oidc.config.enabled else None,
+            },
+        }
+
+    @app.get("/auth/oidc/login", tags=["Authentication"])
+    def oidc_login():
+        current_oidc = app.state.oidc_service
+        if not current_oidc.config.enabled:
+            raise HTTPException(status_code=404, detail="OIDC login is not enabled on the server")
+        try:
+            started = current_oidc.start_login()
+        except OIDCError as error:
+            raise HTTPException(status_code=503, detail=str(error)) from None
+        response = RedirectResponse(url=started["authorization_url"], status_code=302)
+        response.set_cookie(
+            auth.config.oidc_cookie_name,
+            started["binding_token"],
+            max_age=started["max_age"],
+            httponly=True,
+            secure=auth.config.secure_cookie,
+            samesite="lax",
+            path="/",
+        )
+        return response
+
+    @app.get("/auth/oidc/callback", tags=["Authentication"])
+    def oidc_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+        current_oidc = app.state.oidc_service
+        if not current_oidc.config.enabled:
+            raise HTTPException(status_code=404, detail="OIDC login is not enabled on the server")
+
+        def _error_redirect(code_label: str, detail: str):
+            store.record_audit_event(
+                "oidc_login_failed",
+                outcome="denied",
+                actor_name="oidc-callback",
+                actor_role="none",
+                actor_kind="session",
+                resource="/auth/oidc/callback",
+                detail=detail,
+            )
+            resp = RedirectResponse(url=f"/?{urlencode({'auth_error': code_label})}", status_code=302)
+            resp.delete_cookie(
+                auth.config.oidc_cookie_name,
+                path="/",
+                httponly=True,
+                secure=auth.config.secure_cookie,
+                samesite="lax",
+            )
+            return resp
+
+        if error:
+            return _error_redirect("oidc_provider_error", f"idp_error={error[:64]}")
+
+        binding = request.cookies.get(auth.config.oidc_cookie_name, "")
+        try:
+            user = current_oidc.complete_login(code=code, state=state, binding_token=binding)
+        except OIDCAuthorizationError:
+            return _error_redirect("oidc_role_denied", "no_permitted_role_mapped")
+        except PermissionError:
+            return _error_redirect("oidc_account_disabled", "account_disabled_or_not_provisioned")
+        except OIDCError:
+            return _error_redirect("oidc_verification_failed", "state_or_token_verification_failed")
+
+        previous = request.cookies.get(auth.config.cookie_name, "")
+        session_data = auth.issue_oidc_session(user, previous_token=previous)
+        response = RedirectResponse(url="/", status_code=302)
+        response.set_cookie(
+            auth.config.cookie_name,
+            session_data["token"],
+            max_age=auth.config.session_seconds,
+            httponly=True,
+            secure=auth.config.secure_cookie,
+            samesite="strict",
+            path="/",
+        )
+        response.delete_cookie(
+            auth.config.oidc_cookie_name,
+            path="/",
+            httponly=True,
+            secure=auth.config.secure_cookie,
+            samesite="lax",
+        )
+        return response
+
     @app.post("/auth/login", tags=["Authentication"])
     def login(body: LoginInput, request: Request, response: Response):
-        result, status = auth.login(body.username, body.password,
-                                    request.client.host if request.client else "unknown",
-                                    request.cookies.get(auth.config.cookie_name, ""))
+        result, status = auth.login(
+            body.username,
+            body.password,
+            request.client.host if request.client else "unknown",
+            request.cookies.get(auth.config.cookie_name, ""),
+        )
         if status != 200:
-            messages = {401: "Invalid credentials", 429: "Too many login attempts; retry later",
-                        503: "Browser login is not configured on the server"}
+            messages = {
+                401: "Invalid credentials",
+                429: "Too many login attempts; retry later",
+                503: "Browser login is not configured on the server",
+            }
             headers = {"Retry-After": "300"} if status == 429 else None
             raise HTTPException(status_code=status, detail=messages[status], headers=headers)
-        response.set_cookie(auth.config.cookie_name, result["token"],
-                            max_age=auth.config.session_seconds, httponly=True,
-                            secure=auth.config.secure_cookie, samesite="strict", path="/")
-        return {"authenticated": True, "username": result["username"],
-                "csrf_token": result["csrf_token"], "expires_at": result["expires"]}
+        response.set_cookie(
+            auth.config.cookie_name,
+            result["token"],
+            max_age=auth.config.session_seconds,
+            httponly=True,
+            secure=auth.config.secure_cookie,
+            samesite="strict",
+            path="/",
+        )
+        role = result.get("role", "admin")
+        return {
+            "authenticated": True,
+            "username": result["username"],
+            "role": role,
+            "permissions": permissions_for_role(role),
+            "auth_source": result.get("auth_source", "env"),
+            "require_distinct_approver": auth.config.require_distinct_approver,
+            "csrf_token": result["csrf_token"],
+            "expires_at": result["expires"],
+        }
 
     @app.get("/auth/session", tags=["Authentication"])
     def session(request: Request):
         identity = request.state.identity
-        return {"authenticated": True, "username": identity["operator"],
-                "csrf_token": identity.get("csrf_token"), "expires_at": identity.get("expires")}
+        role = identity.get("role", "viewer")
+        return {
+            "authenticated": True,
+            "username": identity["operator"],
+            "role": role,
+            "permissions": permissions_for_role(role),
+            "auth_source": identity.get("auth_source", "env"),
+            "require_distinct_approver": auth.config.require_distinct_approver,
+            "csrf_token": identity.get("csrf_token"),
+            "expires_at": identity.get("expires"),
+        }
 
     @app.post("/auth/logout", tags=["Authentication"])
     def logout(request: Request, response: Response):
@@ -101,18 +262,142 @@ def create_app():
         if identity["kind"] != "session":
             raise HTTPException(status_code=400, detail="Logout requires a browser session")
         store.delete_session(identity["token_hash"])
-        response.delete_cookie(auth.config.cookie_name, path="/", httponly=True,
-                               secure=auth.config.secure_cookie, samesite="strict")
+        store.record_audit_event(
+            "logout",
+            outcome="allowed",
+            actor_name=identity["operator"],
+            actor_role=identity.get("role", "viewer"),
+            actor_kind=identity["kind"],
+            resource="/auth/logout",
+        )
+        response.delete_cookie(
+            auth.config.cookie_name,
+            path="/",
+            httponly=True,
+            secure=auth.config.secure_cookie,
+            samesite="strict",
+        )
         return {"authenticated": False}
+
+    @app.get("/auth/users", tags=["Administration"], summary="List RBAC users (admin only)")
+    def list_users():
+        _require("admin", "GET /auth/users")
+        return {
+            "users": store.list_users(),
+            "bootstrap_admin": {
+                "configured": bool(auth.config.password_hash),
+                "username": auth.config.username if auth.config.password_hash else None,
+            },
+            "require_distinct_approver": auth.config.require_distinct_approver,
+        }
+
+    @app.post("/auth/users", tags=["Administration"], status_code=201, summary="Create a local RBAC user (admin only)")
+    def create_user(body: CreateUserInput):
+        who = _require("admin", "POST /auth/users")
+        try:
+            encoded = password_hash(body.password)
+            created = store.create_user(
+                body.username,
+                body.role,
+                password_hash=encoded,
+                email=body.email,
+                display_name=body.display_name,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        store.record_audit_event(
+            "user_created",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"user:{created['username']}",
+            detail=f"role={created['role']}",
+        )
+        return created
+
+    @app.patch("/auth/users/{username}", tags=["Administration"], summary="Update user role, status, or password (admin only)")
+    def update_user(username: str, body: UpdateUserInput):
+        who = _require("admin", f"PATCH /auth/users/{username}")
+        if body.role is None and body.password is None and body.email is None and body.display_name is None and body.disabled is None:
+            raise HTTPException(status_code=400, detail="Supply at least one field to update")
+        if username.strip() == who["operator"] and (
+            body.disabled is True or (body.role is not None and body.role.strip().lower() != "admin")
+        ):
+            raise HTTPException(status_code=400, detail="Admins cannot demote or disable their own account")
+        try:
+            pw_hash = password_hash(body.password) if body.password is not None else None
+            updated = store.update_user(
+                username,
+                role=body.role,
+                password_hash=pw_hash,
+                email=body.email,
+                display_name=body.display_name,
+                disabled=body.disabled,
+                env_admin_active=bool(auth.config.password_hash),
+            )
+        except KeyError:
+            raise HTTPException(status_code=404, detail="User does not exist") from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        changes = [k for k in ("role", "disabled", "email", "display_name") if getattr(body, k) is not None]
+        if body.password is not None:
+            changes.append("password_reset")
+        store.record_audit_event(
+            "user_updated",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"user:{updated['username']}",
+            detail=f"role={updated['role']},disabled={updated['disabled']},fields={','.join(changes)}",
+        )
+        return updated
+
+    @app.delete("/auth/users/{username}", tags=["Administration"], summary="Delete a user and revoke sessions (admin only)")
+    def delete_user(username: str):
+        who = _require("admin", f"DELETE /auth/users/{username}")
+        if username.strip() == who["operator"]:
+            raise HTTPException(status_code=400, detail="Admins cannot delete their own account")
+        try:
+            deleted = store.delete_user(username, env_admin_active=bool(auth.config.password_hash))
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        if not deleted:
+            raise HTTPException(status_code=404, detail="User does not exist")
+        store.record_audit_event(
+            "user_deleted",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"user:{username.strip()}",
+        )
+        return {"username": username.strip(), "deleted": True}
+
+    @app.get("/auth/audit-events", tags=["Administration"], summary="List role-scoped auth & RBAC audit events (admin only)")
+    def list_audit_events(limit: int = 100, event_type: str = "", actor: str = ""):
+        _require("admin", "GET /auth/audit-events")
+        events = store.list_audit_events(limit=limit, event_type=event_type, actor_name=actor)
+        return {"events": events, "count": len(events)}
 
     @app.get("/auth/config", tags=["Configuration"])
     def configuration_status():
         return {
-            "providers": {"groq": bool(os.getenv("GROQ_API_KEY", "").strip()),
-                          "anthropic": bool(os.getenv("ANTHROPIC_API_KEY", "").strip()),
-                          "ollama": True},
-            "aws": {"credential_source": "server", "identity_verified": False,
-                    "region": os.getenv("AWS_DEFAULT_REGION", "us-east-1")},
+            "providers": {
+                "groq": bool(os.getenv("GROQ_API_KEY", "").strip()),
+                "anthropic": bool(os.getenv("ANTHROPIC_API_KEY", "").strip()),
+                "ollama": True,
+            },
+            "aws": {
+                "credential_source": "server",
+                "identity_verified": False,
+                "region": os.getenv("AWS_DEFAULT_REGION", "us-east-1"),
+            },
+            "auth": {
+                "require_distinct_approver": auth.config.require_distinct_approver,
+                "oidc_enabled": app.state.oidc_service.config.enabled,
+            },
         }
 
     @app.get("/auth/aws-identity", tags=["Configuration"])
@@ -130,8 +415,9 @@ def create_app():
     def ready():
         knowledge_base = getattr(server, "knowledge_base", None) if server._RAG_AVAILABLE else None
         result = check_readiness(store, knowledge_base)
-        result["checks"]["authentication"] = "ok" if auth.config.configured else "unavailable"
-        if not auth.config.configured:
+        auth_ok = auth.is_configured()
+        result["checks"]["authentication"] = "ok" if auth_ok else "unavailable"
+        if not auth_ok:
             result["status"] = "not_ready"
         return JSONResponse(result, status_code=200 if result["status"] == "ready" else 503)
 
@@ -208,6 +494,7 @@ def create_app():
 
     @app.post('/findings/{finding_id}/state', tags=['Security'], summary='Acknowledge, suppress, or reactivate a finding')
     def update_finding_state(finding_id: str, body: FindingStateInput, request: Request):
+        _require("operator", f"POST /findings/{finding_id}/state")
         identity = getattr(request.state, 'identity', None) or {}
         operator_name = identity.get('operator', '') if isinstance(identity, dict) else ''
         try:
@@ -227,6 +514,7 @@ def create_app():
 
     @app.delete('/findings/{finding_id}/state', tags=['Security'], summary='Clear a finding acknowledgement or suppression')
     def delete_finding_state(finding_id: str):
+        _require("operator", f"DELETE /findings/{finding_id}/state")
         try:
             cleared = store.clear_finding_state(finding_id)
             return {'finding_id': finding_id, 'state': 'active', 'cleared': cleared}
@@ -243,9 +531,12 @@ def create_app():
 
     @app.post('/jobs/{job_id}/cancel', tags=['Jobs'])
     def cancel_job(job_id: str):
+        _require("operator", f"POST /jobs/{job_id}/cancel")
         from services.jobs import Jobs
         try:
             return Jobs(store).cancel(job_id)
+        except AuthorizationError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from None
         except KeyError:
             raise HTTPException(status_code=404, detail='Job does not exist') from None
         except ValueError as error:
@@ -257,6 +548,7 @@ def create_app():
 
     @app.post("/api/ollama/pull", tags=["Ollama"])
     async def ollama_pull(request: Request):
+        _require("operator", "POST /api/ollama/pull")
         return await server._ollama_pull_endpoint(request)
 
     @app.get(
@@ -269,6 +561,7 @@ def create_app():
         Binary file download — cannot be an MCP tool because MCP returns JSON only.
         This is the one endpoint that must remain as a real REST route.
         """
+        _require("approver", f"GET /terraform/keys/{execution_id}/{filename}")
         try:
             key_bytes = get_key_file(execution_id, filename)
             return Response(
@@ -284,7 +577,6 @@ def create_app():
         except (FileNotFoundError, KeyError):
             raise HTTPException(status_code=404, detail="Key artifact not found")
 
-
     @app.post(
         "/rag/documents/upload",
         tags=["Knowledge Base"],
@@ -299,6 +591,7 @@ def create_app():
         Multipart file upload — cannot be an MCP tool parameter because MCP is JSON-only.
         This mirrors the rag_upload_file MCP tool but accepts raw bytes via multipart/form-data.
         """
+        _require("operator", "POST /rag/documents/upload")
         if not server._RAG_AVAILABLE:
             raise HTTPException(status_code=503, detail="RAG knowledge base is not available.")
         try:

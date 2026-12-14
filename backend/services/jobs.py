@@ -256,6 +256,12 @@ class Jobs:
             if job['status'] != 'queued':
                 raise ValueError('Only queued work can be cancelled; dispatched changes cannot be undone by cancellation')
             if job['operation'] == '_approved_action':
+                from services.rbac import AuthorizationError, require_role
+                try:
+                    require_role('approver', resource=f'cancel_approved_job:{job_id}')
+                except AuthorizationError:
+                    connection.rollback()
+                    require_role('approver', resource=f'cancel_approved_job:{job_id}', store=self.store)
                 entry = json.loads(connection.execute('SELECT payload FROM executions WHERE execution_id=?', (job['execution_id'],)).fetchone()[0])
                 if entry['status'] != 'applying' or entry.get('job_id') != job_id:
                     raise ValueError('Action no longer belongs to this queued job')
@@ -326,6 +332,7 @@ class Jobs:
                 expired_sessions = connection.execute(
                     'DELETE FROM sessions WHERE expires <= ?', (now,)
                 ).rowcount
+                connection.execute('DELETE FROM oidc_states WHERE expires <= ?', (now,))
                 expired_attempts = connection.execute(
                     'DELETE FROM login_attempts WHERE window_start <= ?', (now - 300,)
                 ).rowcount

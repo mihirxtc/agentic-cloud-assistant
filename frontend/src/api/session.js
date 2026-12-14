@@ -66,3 +66,9 @@ export async function signOut() {
   if (!response.ok && response.status !== 401) throw new Error('Sign-out failed. Please try again.')
   clearSession()
 }
+
+export async function fetchAuthProviders() {
+  const response = await authFetch('/auth/providers')
+  if (!response.ok) return { local: true, oidc: { enabled: false, display_name: '', login_path: null } }
+  return response.json()
+}

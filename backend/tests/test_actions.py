@@ -263,7 +263,7 @@ def test_schema_three_upgrade_backs_up_and_preserves_sessions(action_env):
     env[2].initialize()
     with sqlite3.connect(env[2].path) as db:
         db.execute('PRAGMA user_version = 3')
-        db.execute("INSERT INTO sessions VALUES ('token', 'csrf', 'operator', 'config', 12345)")
+        db.execute("INSERT INTO sessions (token_hash, csrf_token, operator, config_tag, expires) VALUES ('token', 'csrf', 'operator', 'config', 12345)")
     reopened = ExecutionStore(env[2].data_dir, Path('/nonexistent-history'))
     reopened.initialize()
     backup = next((env[2].data_dir / 'backups').glob('schema-v3-*.sqlite3'))
@@ -271,7 +271,7 @@ def test_schema_three_upgrade_backs_up_and_preserves_sessions(action_env):
         assert db.execute('PRAGMA user_version').fetchone()[0] == 3
         assert db.execute('SELECT token_hash FROM sessions').fetchone()[0] == 'token'
     with sqlite3.connect(reopened.path) as db:
-        assert db.execute('PRAGMA user_version').fetchone()[0] == 6
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 7
         assert db.execute('SELECT token_hash FROM sessions').fetchone()[0] == 'token'
 
 

@@ -19,8 +19,9 @@ How it stays in sync automatically:
 
 from typing import Any, Optional
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastmcp import Client
+from fastmcp.exceptions import ToolError
 from pydantic import ConfigDict, Field, create_model
 
 _TOOL_GROUPS: dict[str, str] = {
@@ -125,49 +126,45 @@ def _make_handler(tool_name: str, mcp_instance, input_model):
       - With input model:    handler(body: InputModel) — Swagger shows the schema
       - Without input model: handler()                 — tool takes no arguments
 
-    The handler calls the tool via FastMCP's in-process Client.
-    This goes through no HTTP — it is a direct in-memory function call,
+    The handler enforces RBAC before calling the tool via FastMCP's in-process
+    Client. This goes through no HTTP — it is a direct in-memory function call,
     so there is zero network overhead compared to calling the tool directly.
-
-    result.data is FastMCP 3.x's already-parsed Python object — no JSON
-    parsing needed. Falls back to result.content[0].text if data is None.
     """
-    if input_model is not None:
-        async def handler(body: input_model):  # type: ignore[valid-type]
-            args = body.model_dump(exclude_none=True)
+    async def _invoke(args: dict):
+        from services.rbac import AuthorizationError, authorize_tool
+        from services.storage import get_execution_store
+        try:
+            authorize_tool(tool_name, store=get_execution_store())
+        except AuthorizationError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        try:
             async with Client(mcp_instance) as client:
                 result = await client.call_tool(tool_name, args)
-            if result.is_error:
-                return {"error": str(result.data)}
-            if isinstance(result.data, (dict, list)):
-                return result.data
-            if result.data is not None:
-                return {"result": result.data}
-            # Fallback: parse content text
-            if result.content:
-                import json as _json
-                try:
-                    return _json.loads(result.content[0].text)
-                except Exception:
-                    return {"result": result.content[0].text}
-            return {}
+        except ToolError as exc:
+            message = str(exc)
+            if "Forbidden:" in message or "Two-person approval is enabled" in message:
+                raise HTTPException(status_code=403, detail=message) from None
+            raise
+        if result.is_error:
+            return {"error": str(result.data)}
+        if isinstance(result.data, (dict, list)):
+            return result.data
+        if result.data is not None:
+            return {"result": result.data}
+        if result.content:
+            import json as _json
+            try:
+                return _json.loads(result.content[0].text)
+            except Exception:
+                return {"result": result.content[0].text}
+        return {}
+
+    if input_model is not None:
+        async def handler(body: input_model):  # type: ignore[valid-type]
+            return await _invoke(body.model_dump(exclude_none=True))
     else:
         async def handler():  # type: ignore[misc]
-            async with Client(mcp_instance) as client:
-                result = await client.call_tool(tool_name, {})
-            if result.is_error:
-                return {"error": str(result.data)}
-            if isinstance(result.data, (dict, list)):
-                return result.data
-            if result.data is not None:
-                return {"result": result.data}
-            if result.content:
-                import json as _json
-                try:
-                    return _json.loads(result.content[0].text)
-                except Exception:
-                    return {"result": result.content[0].text}
-            return {}
+            return await _invoke({})
 
     # FastAPI uses __name__ as the operationId in the OpenAPI spec
     handler.__name__ = tool_name

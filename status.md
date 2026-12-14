@@ -1,6 +1,70 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **10 December 2026** (UTC).
+Updated: **14 December 2026** (UTC).
+
+## Multi-user RBAC, two-person approval & optional OIDC/SSO (Phase 4.1) — 14 December 2026
+
+Completed Phase 4.1 on branch `phase-4-1-rbac-and-oidc` (from `main` `cc5aa60`), upgrading
+authentication and authorization from single-operator access to multi-user RBAC with
+optional two-person approval and self-hosted OIDC/SSO while preserving full backwards
+compatibility with existing single-operator configurations:
+
+- **SQLite schema v7 migration (`backend/services/storage.py`):**
+  - Added automatic pre-upgrade snapshot backup (`data/backups/schema-v{1..6}-*.sqlite3`,
+    mode `0600`) and additive migration adding `users` (local PBKDF2 & OIDC identities),
+    role-scoped `audit_events`, single-use `oidc_states`, and `role`/`auth_source` columns
+    on `sessions` (preserving legacy sessions as `env` / `admin`).
+  - Added `create_user`, `get_user`, `get_user_by_oidc`, `list_users`, `update_user`,
+    `delete_user`, `upsert_oidc_user`, `record_audit_event`, `list_audit_events`, and
+    atomic `create_oidc_state` / `consume_oidc_state`. Role changes, password resets,
+    disabling, or deleting a user immediately rotate `credential_tag` and revoke active
+    sessions; deleting or demoting the last active admin is blocked.
+- **RBAC policy, multi-user auth & two-person approval (`backend/services/rbac.py`, `backend/services/auth.py`, `backend/services/action_service.py`, `backend/mcp_server.py`, `backend/docs_generator.py`, `backend/http_app.py`, `backend/services/jobs.py`, `backend/services/evidence_report.py`):**
+  - Defined `viewer` < `operator` < `approver` < `admin` hierarchy and mapped all 48
+    registered MCP tools explicitly in `TOOL_MIN_ROLE` (unmapped tools fail closed to
+    `admin`).
+  - Enforced RBAC across direct HTTP routes (`http_app.py`), REST tool wrappers
+    (`/tools/{name}` → HTTP `403`), and FastMCP middleware (`_RBACMiddleware` on `/mcp/`),
+    plus `ACA_MCP_TOKEN_ROLE` bearer-token scoping and `approver`-only cancellation of
+    queued `_approved_action` jobs.
+  - Added optional two-person approval (`ACA_REQUIRE_DISTINCT_APPROVER=true`) enforced
+    transactionally inside `ExecutionStore.claim_action` (`proposed_by` != approver on
+    `approved=True`, recording `distinct_approver_denied` in `audit_events`), and included
+    actor roles in workflow evidence reports.
+  - Added admin REST routes (`GET/POST /auth/users`, `PATCH/DELETE /auth/users/{username}`,
+    `GET /auth/audit-events`) and CLI subcommands (`create-user`, `list-users`, `set-role`,
+    `disable-user`, `enable-user`, `reset-password`).
+- **Optional OIDC/SSO login (`backend/services/oidc.py`, `backend/http_app.py`, `backend/services/deploy_check.py`, `backend/services/logging_config.py`):**
+  - Implemented Authorization Code + PKCE (`S256`) flow (`/auth/providers`,
+    `/auth/oidc/login`, `/auth/oidc/callback`) with single-use SQLite state, `HttpOnly`
+    `SameSite=Lax` login-CSRF binding cookie, discovery issuer verification, asymmetric-only
+    JWKS ID-token verification (`RS256`/`ES256`/`PS256`/`EdDSA`, rejecting `HS256`/`none`),
+    nested claim role mapping (`ACA_OIDC_ROLE_CLAIM` + `ACA_OIDC_ROLE_MAPPING`), and
+    fail-closed behavior when unmapped or disabled.
+  - Extended `deploy_check.py` to validate OIDC/RBAC env settings (blocking
+    `ACA_OIDC_ALLOW_INSECURE_HTTP=true` in production) and `logging_config.py` to scrub
+    `ACA_OIDC_CLIENT_SECRET`, `code_verifier`, and OIDC tokens.
+- **Frontend auth, OIDC & RBAC UI (`frontend/src/utils/rbac.js`, `frontend/src/api/users.js`, `frontend/src/api/session.js`, `frontend/src/contexts/AuthContext.jsx`, `frontend/src/components/LoginPage.jsx`, `frontend/src/components/UserManagementModal.jsx`, `frontend/src/components/ui/Topbar.jsx`, `frontend/src/components/ui/ActionReview.jsx`, `frontend/src/components/Dashboard.jsx`, `frontend/src/App.jsx`, `frontend/src/components/panels/JobsPanel.jsx`, `frontend/src/components/panels/TerraformPanel.jsx`, `frontend/src/components/panels/SecurityAgentPanel.jsx`):**
+  - Added `LoginPage` SSO button discovery (`/auth/providers`) and safe `?auth_error=`
+    handling, Topbar user/role badge and admin-only lazy-loaded `UserManagementModal`
+    (users + audit log), and role / two-person approval gating across `ActionReview`,
+    `TerraformPanel`, `SecurityAgentPanel`, and `JobsPanel`.
+- **Verification (14 December 2026):**
+  - **Backend:** New Phase 4.1 suite (`tests/test_phase4_1_rbac_and_oidc.py`: **9/9 passed**),
+    loopback process recovery & runner suites (`tests/test_process_recovery.py` +
+    `tests/test_runner.py`: **82/82 passed**), updated storage/jobs/workflow/Phase 3.1 suites
+    (**50/50 passed**), and `python -m compileall -q` all passed (note: 1 `pypdf` test in
+    `test_ai_rag_p04.py` and 4 optional `chromadb` tests await `./scripts/setup.sh` refresh
+    of the local macOS `.venv`).
+  - **Scripts & hygiene:** `.venv/bin/python -m unittest discover -s scripts/tests -v`
+    passed (**14/14**); `git diff --check` passed.
+  - **Frontend:** `npm run lint` (0 warnings), `npm test` (**48/48**, including new
+    `tests/rbac.test.js`), and `npm run build` (**0 warnings**, `58.95 kB` main bundle,
+    lazy `UserManagementModal` `8.47 kB`) all passed.
+- **Remaining v1 release gates & Phase 4 roadmap:**
+  - Live sandbox AWS acceptance (`P0.3`, specification in `docs/sandbox-acceptance.md`).
+  - Clean-host release rehearsal & v1.0.0 tag (`P1.4`, procedure in `docs/release-checklist.md`).
+  - Phase 4.2: Cross-account `AssumeRole` onboarding & scheduled background scans.
 
 ## FinOps enhancements: AWS Budgets, Cost Forecast, breakdowns & idle-resource signals (Phase 3.3) — 10 December 2026
 
