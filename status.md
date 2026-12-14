@@ -2,6 +2,22 @@
 
 Updated: **14 December 2026** (UTC).
 
+## Cross-machine resume checkpoint — 14 December 2026
+
+- **Latest merged `main` baseline:** `c41b8fc` (Phase 4.1 merged at `832f7be`, Phase 4.2 merged at `c41b8fc`).
+- **Roadmap completion:** Steps 1–9, P0.1/P0.2/P0.4, P1.1–P1.3, Phases 0–2 hardening, Phase 3 (3.1–3.3), and Phase 4 (4.1–4.2) are **all implemented and merged on `main`**.
+- **Database schema:** SQLite schema **v8** (`executions`, `metadata`, `sessions` w/ role & auth_source, `login_attempts`, `scans`, `action_requests`, `action_locks`, `action_events`, `jobs`, `job_requests`, `finding_states`, `users`, `audit_events`, `oidc_states`, `aws_accounts`, `scheduled_jobs`, `notification_deliveries`).
+- **Next machine startup:**
+  ```bash
+  git fetch --prune
+  git checkout main
+  git pull --ff-only origin main
+  ./scripts/setup.sh   # if lockfiles changed since last pull on that machine
+  ```
+- **What remains to work on next (v1.0.0 release gates):**
+  1. **`P0.3` — Live disposable sandbox AWS acceptance** ([docs/sandbox-acceptance.md](docs/sandbox-acceptance.md)): run live STS/scan/cost/playbook/apply/destroy verification in an isolated sandbox AWS account and record dated results in `status.md`.
+  2. **`P1.4` — Clean-host Docker/HTTPS release rehearsal & `v1.0.0` tag** ([docs/release-checklist.md](docs/release-checklist.md)): clean-host `deploy_check --mode production`, Compose + Caddy HTTPS startup, five-volume encrypted backup/restore + credential rotation drill, then `git tag -a v1.0.0`.
+
 ## Cross-account `AssumeRole` registry, scheduled background scans & webhooks (Phase 4.2) — 14 December 2026
 
 Completed Phase 4.2 (wrapping up all planned roadmap features through Phase 4) on branch
