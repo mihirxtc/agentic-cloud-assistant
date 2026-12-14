@@ -149,10 +149,11 @@ in the non-root web API. Only the trusted runner mounts `terraform_workdirs` at
 receives one workspace subpath. A private `runner_credentials` volume is mounted
 read-only in the API/background worker/runner; it is absent from Terraform job containers. Outside Docker, API defaults
 remain `backend/data` and `backend/chroma_db`; Terraform still requires the runner.
-`ACA_DATA_DIR` and `CHROMA_DB_PATH` configure API storage. SQLite uses schema version 6, including
-server sessions, login throttling, scan provenance, idempotency requests, target
+`ACA_DATA_DIR` and `CHROMA_DB_PATH` configure API storage. SQLite uses schema version 7, including
+server sessions (with role and auth source), RBAC `users`, role-scoped `audit_events`,
+short-lived `oidc_states`, login throttling, scan provenance, idempotency requests, target
 locks, execution transition events, durable jobs, and operator finding lifecycle
-states (`finding_states`). Upgrading a version-1 through version-5 database first
+states (`finding_states`). Upgrading a version-1 through version-6 database first
 creates a SQLite snapshot under `data/backups/schema-vN-*.sqlite3`, preserving
 execution history, sessions, and existing records.
 Durable jobs, worker claims and progress are persisted in this database. See Background jobs below.
@@ -310,8 +311,32 @@ not secret fields. On upgrade, the frontend removes `aca_auth` and
 Password and CSRF choices are informed by the primary
 [OWASP password storage](https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html)
 and [CSRF prevention](https://cheatsheetseries.owasp.org/cheatsheets/Cross-Site_Request_Forgery_Prevention_Cheat_Sheet.html)
-guidance. Authentication establishes the single operator's identity;
-transactional approvals are described below; Terraform isolation remains planned.
+guidance.
+
+### Multi-user RBAC, two-person approval, and optional OIDC/SSO (Phase 4.1)
+
+The single-operator env credentials (`ACA_OPERATOR_USERNAME` / `ACA_OPERATOR_PASSWORD_HASH`)
+remain supported as a bootstrap `admin` account, and can be paired with or replaced by
+SQLite-backed local PBKDF2 accounts and optional self-hosted OIDC/SSO login:
+
+- **Roles (`viewer` < `operator` < `approver` < `admin`):**
+  - `viewer`: read-only scans, findings, costs/budgets/idle signals, history, evidence reports, jobs, chat, and RAG queries.
+  - `operator`: everything in `viewer`, plus creating remediation proposals and Terraform plans, managing finding states (`acknowledged`/`suppressed`), uploading/deleting Knowledge Base documents, verifying remediations, inspecting interrupted actions, and cancelling non-approved queued jobs.
+  - `approver`: everything in `operator`, plus approving/rejecting mutations (`run_terraform_apply_mcp`, `agent_approve`), cancelling queued approved jobs before claim, reconciling interrupted actions (`reconcile_action`), and downloading generated `.pem` private keys.
+  - `admin`: everything in `approver`, plus user/role management (`/auth/users`) and viewing role-scoped authentication/RBAC `audit_events` (`/auth/audit-events`).
+- **Defense-in-depth enforcement:** RBAC is checked on direct HTTP routes (`http_app.py`), REST tool wrappers (`/tools/{name}` → HTTP `403`), and FastMCP tool middleware (`/mcp/` JSON-RPC → `ToolError("Forbidden: ...")`). Any unmapped tool fails closed to `admin`. Machine bearer tokens can be scoped via `ACA_MCP_TOKEN_ROLE` (default `admin`).
+- **Two-person approval (`ACA_REQUIRE_DISTINCT_APPROVER=true`):** Enforced transactionally inside `ExecutionStore.claim_action` so the user who proposed an execution (`proposed_by`) cannot approve (`approved=true`) their own proposal; a second `approver`/`admin` must approve it with the exact `approval_digest`. Denials are recorded as `distinct_approver_denied` in `audit_events`.
+- **CLI user management:**
+  ```bash
+  cd backend
+  python -m services.auth create-user --username alice --role viewer
+  python -m services.auth list-users
+  python -m services.auth set-role --username alice --role operator
+  python -m services.auth disable-user --username alice
+  python -m services.auth reset-password --username alice
+  ```
+  Role changes, password resets, disabling, or deleting a user immediately rotate their `credential_tag` and revoke active sessions. Admins cannot demote/disable/delete themselves or remove the last active admin account.
+- **Optional OIDC/SSO (`ACA_OIDC_ENABLED=true`):** Uses Authorization Code + PKCE (`S256`), single-use server-side `oidc_states`, an `HttpOnly` `SameSite=Lax` login-CSRF binding cookie, discovery issuer verification, and asymmetric-only JWKS ID-token verification (`RS256`/`ES256`/`PS256`/`EdDSA`, rejecting `none`/`HS256`). Roles are resolved from `ACA_OIDC_ROLE_CLAIM` + `ACA_OIDC_ROLE_MAPPING` (or `ACA_OIDC_DEFAULT_ROLE`; unset fails closed). Configure `ACA_OIDC_ISSUER`, `ACA_OIDC_CLIENT_ID`, `ACA_OIDC_REDIRECT_URI` (origin must be in `ACA_ALLOWED_ORIGINS`), and optional `ACA_OIDC_CLIENT_SECRET`. Use `python -m services.deploy_check --mode production` to validate OIDC/RBAC settings without printing secrets.
 
 ## AWS account and region binding
 

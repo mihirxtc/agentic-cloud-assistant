@@ -348,8 +348,8 @@ def test_retention_prunes_old_read_results_but_preserves_evidence_and_active_job
             j['updated_at'] = old
             db.execute('UPDATE jobs SET payload=? WHERE job_id=?', (json.dumps(j), jid))
         # Seed one expired and one active browser session.
-        db.execute("INSERT INTO sessions VALUES ('expired-tok', 'csrf1', 'op', 'tag', ?)", (now - 10,))
-        db.execute("INSERT INTO sessions VALUES ('active-tok', 'csrf2', 'op', 'tag', ?)", (now + 3600,))
+        db.execute("INSERT INTO sessions (token_hash, csrf_token, operator, config_tag, expires) VALUES ('expired-tok', 'csrf1', 'op', 'tag', ?)", (now - 10,))
+        db.execute("INSERT INTO sessions (token_hash, csrf_token, operator, config_tag, expires) VALUES ('active-tok', 'csrf2', 'op', 'tag', ?)", (now + 3600,))
         db.commit()
 
     # Dry run makes zero mutations.

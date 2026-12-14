@@ -1,9 +1,11 @@
 import { useState, useEffect } from 'react'
 import { listJobs, getJob, cancelJob } from '../../api/jobs'
 import { callTool } from '../../api/mcpClient'
+import { useAuth } from '../../contexts/useAuth'
 import ActionReview from '../ui/ActionReview'
 
 export default function JobsPanel() {
+  const { canPropose, canApprove } = useAuth()
   const [jobs, setJobs] = useState([])
   const [selected, setSelected] = useState(null)
   const [evidence, setEvidence] = useState(null)
@@ -43,7 +45,7 @@ export default function JobsPanel() {
         <div>{job.aws_identity?.account_id} · {job.aws_identity?.region} · {job.status.replaceAll('_', ' ')}</div>
         <div role="status">{job.stage} · {new Date(job.updated_at * 1000).toLocaleString()}</div>
         <button className="aca-btn-ghost small" disabled={busy} onClick={() => act(() => inspect(job))}>View progress and result</button>
-        {job.status === 'queued' && <button className="aca-btn-ghost small" disabled={busy} onClick={() => act(async () => { await cancelJob(job.job_id); setJobs((await listJobs()).jobs) })}>Cancel queued job</button>}
+        {job.status === 'queued' && (job.operation === '_approved_action' ? canApprove : canPropose) && <button className="aca-btn-ghost small" disabled={busy} onClick={() => act(async () => { await cancelJob(job.job_id); setJobs((await listJobs()).jobs) })}>Cancel queued job</button>}
       </article>)}
       {selected && <div role="region" aria-label="Job detail" className="aca-summary">
         <strong>{selected.job_id} · {selected.status}</strong>
@@ -53,9 +55,9 @@ export default function JobsPanel() {
         {selected.error && <p>{selected.error}</p>}
         {selected.result?.status === 'awaiting_approval' && <ActionReview key={selected.result.execution_id} proposal={selected.result} onComplete={() => act(() => inspect(selected))} />}
         {selected.result && <details><summary>Saved result</summary><pre className="aca-code" style={{ maxHeight: 360, overflow: 'auto' }}>{JSON.stringify(selected.result, null, 2)}</pre></details>}
-        {selected.execution_id && ['reconciliation_required', 'interrupted', 'failed'].includes(selected.status) && <button className="aca-btn-ghost small" disabled={busy} onClick={() => act(async () => setEvidence(await callTool('inspect_interrupted_action', { execution_id: selected.execution_id, aws_region: selected.aws_identity?.region })))}>Inspect execution outcome</button>}
+        {selected.execution_id && canPropose && ['reconciliation_required', 'interrupted', 'failed'].includes(selected.status) && <button className="aca-btn-ghost small" disabled={busy} onClick={() => act(async () => setEvidence(await callTool('inspect_interrupted_action', { execution_id: selected.execution_id, aws_region: selected.aws_identity?.region })))}>Inspect execution outcome</button>}
         {evidence && <div><p>{evidence.message}</p><details><summary>Outcome evidence</summary><pre className="aca-code" style={{ maxHeight: 300, overflow: 'auto' }}>{JSON.stringify(evidence, null, 2)}</pre></details>
-          {evidence.recoverable && <button className="aca-btn-primary" disabled={busy} onClick={() => act(async () => {
+          {evidence.recoverable && canApprove && <button className="aca-btn-primary" disabled={busy} onClick={() => act(async () => {
             await callTool('reconcile_action', { execution_id: evidence.execution_id, evidence_digest: evidence.evidence_digest, aws_region: evidence.aws_identity.region })
             await inspect(selected)
           })}>Confirm reviewed completion</button>}

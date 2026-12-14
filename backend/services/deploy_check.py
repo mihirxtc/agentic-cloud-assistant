@@ -66,9 +66,12 @@ def _auth_from_mapping(env: Mapping[str, str]) -> AuthConfig:
         "ACA_OPERATOR_USERNAME",
         "ACA_OPERATOR_PASSWORD_HASH",
         "ACA_MCP_TOKEN_SHA256",
+        "ACA_MCP_TOKEN_ROLE",
         "ACA_COOKIE_SECURE",
         "ACA_SESSION_SECONDS",
         "ACA_ALLOWED_ORIGINS",
+        "ACA_REQUIRE_DISTINCT_APPROVER",
+        "ACA_OIDC_ENABLED",
     )
     saved = {k: os.environ.get(k) for k in keys}
     try:
@@ -78,6 +81,38 @@ def _auth_from_mapping(env: Mapping[str, str]) -> AuthConfig:
             else:
                 os.environ.pop(k, None)
         return AuthConfig.from_env()
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+
+
+def _oidc_from_mapping(env: Mapping[str, str], origins: tuple[str, ...]):
+    from services.oidc import OIDCConfig
+    keys = (
+        "ACA_OIDC_ENABLED",
+        "ACA_OIDC_ISSUER",
+        "ACA_OIDC_CLIENT_ID",
+        "ACA_OIDC_CLIENT_SECRET",
+        "ACA_OIDC_REDIRECT_URI",
+        "ACA_OIDC_SCOPES",
+        "ACA_OIDC_ROLE_CLAIM",
+        "ACA_OIDC_ROLE_MAPPING",
+        "ACA_OIDC_DEFAULT_ROLE",
+        "ACA_OIDC_AUTO_PROVISION",
+        "ACA_OIDC_DISPLAY_NAME",
+        "ACA_OIDC_ALLOW_INSECURE_HTTP",
+    )
+    saved = {k: os.environ.get(k) for k in keys}
+    try:
+        for k in keys:
+            if k in env:
+                os.environ[k] = env[k]
+            else:
+                os.environ.pop(k, None)
+        return OIDCConfig.from_env(origins)
     finally:
         for k, prev in saved.items():
             if prev is None:
@@ -101,11 +136,12 @@ def validate_deployment(
     warnings: list[str] = []
     checks: dict[str, str] = {}
 
-    # 1. Authentication & origins
+    # 1. Authentication, RBAC & optional OIDC
     try:
         auth = _auth_from_mapping(env)
+        oidc = _oidc_from_mapping(env, auth.origins)
         if not auth.configured:
-            errors.append("Authentication is unconfigured: set ACA_OPERATOR_PASSWORD_HASH or ACA_MCP_TOKEN_SHA256")
+            errors.append("Authentication is unconfigured: set ACA_OPERATOR_PASSWORD_HASH, ACA_MCP_TOKEN_SHA256, or ACA_OIDC_ENABLED=true")
         if mode == "production":
             if not auth.secure_cookie:
                 errors.append("ACA_COOKIE_SECURE must be true in production mode")
@@ -114,7 +150,12 @@ def validate_deployment(
                 errors.append("All ACA_ALLOWED_ORIGINS must use https:// in production mode")
             if env.get("DEBUG", "").strip().lower() == "true":
                 errors.append("DEBUG must be false or unset in production mode")
-        checks["authentication"] = "ok" if not any("Auth" in e or "ACA_COOKIE" in e or "ACA_ALLOWED" in e or "DEBUG" in e for e in errors) else "failed"
+            if oidc.enabled and oidc.allow_insecure_http:
+                errors.append("ACA_OIDC_ALLOW_INSECURE_HTTP must be false in production mode")
+        checks["authentication"] = "ok" if not any(
+            "Auth" in e or "ACA_COOKIE" in e or "ACA_ALLOWED" in e or "DEBUG" in e or "OIDC" in e
+            for e in errors
+        ) else "failed"
     except ValueError as exc:
         errors.append(str(exc))
         checks["authentication"] = "failed"

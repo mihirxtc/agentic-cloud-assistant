@@ -1,5 +1,5 @@
 import { useTweaks } from './components/tweaks/useTweaks'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, lazy, Suspense } from 'react'
 import { Toaster } from 'react-hot-toast'
 import { AuthProvider } from './contexts/AuthContext'
 import { useAuth } from './contexts/useAuth'
@@ -10,6 +10,7 @@ import ErrorBoundary  from './components/ui/ErrorBoundary'
 import LoginPage      from './components/LoginPage'
 import SettingsModal  from './components/SettingsModal'
 import Dashboard      from './components/Dashboard'
+const UserManagementModal = lazy(() => import('./components/UserManagementModal'))
 import TweaksPanel, {
   TweakSection,
   TweakColor,
@@ -20,9 +21,10 @@ import TweaksPanel, {
 } from './components/tweaks/TweaksPanel'
 
 function AppInner() {
-  const { isAuthenticated, checkingSession, sessionError, retrySession }             = useAuth()
+  const { isAuthenticated, checkingSession, sessionError, retrySession, canAdmin } = useAuth()
   const { keys, awsIdentity } = useApiKeys()
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [usersOpen,    setUsersOpen]    = useState(false)
   const [t, setTweak]                   = useTweaks(TWEAK_DEFAULTS)
 
   useEffect(() => {
@@ -58,8 +60,17 @@ function AppInner() {
   return (
     <>
       <Toaster position="top-right" />
-      <Dashboard key={`${keys.region}:${awsIdentity?.partition}:${awsIdentity?.account_id}:${awsIdentity?.arn}`} onOpenSettings={() => setSettingsOpen(true)} />
+      <Dashboard
+        key={`${keys.region}:${awsIdentity?.partition}:${awsIdentity?.account_id}:${awsIdentity?.arn}`}
+        onOpenSettings={() => setSettingsOpen(true)}
+        onOpenUsers={canAdmin ? () => setUsersOpen(true) : undefined}
+      />
       {settingsOpen && <SettingsModal onClose={() => setSettingsOpen(false)} />}
+      {usersOpen && canAdmin && (
+        <Suspense fallback={null}>
+          <UserManagementModal onClose={() => setUsersOpen(false)} />
+        </Suspense>
+      )}
       <TweaksPanel title="Tweaks">
         <TweakSection label="Theme" />
         <TweakColor  label="Accent colour" value={t.accent}      onChange={(v) => setTweak('accent', v)} />

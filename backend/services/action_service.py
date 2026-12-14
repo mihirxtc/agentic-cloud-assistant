@@ -305,9 +305,18 @@ def decide(execution_id, approved, approval_digest='', idempotency_key=''):
     # Rejection is local, including legacy proposals, and cannot mutate infrastructure.
     key = _key(idempotency_key or ('reject_' + execution_id if not approved else ''), 'decision:')
     request = fingerprint({'execution_id': execution_id, 'approved': approved, 'digest': approval_digest})
+    from services.auth import require_distinct_approver_enabled
     from services.jobs import active_job, new_job, Jobs, public
     job = new_job('_approved_action', {}, get_connection().identity) if approved and active_job.get() is None else None
-    entry, claimed = store.claim_action(execution_id, approved, approval_digest, key, request, job=job)
+    entry, claimed = store.claim_action(
+        execution_id,
+        approved,
+        approval_digest,
+        key,
+        request,
+        job=job,
+        require_distinct_approver=require_distinct_approver_enabled(),
+    )
     if approved and entry.get('job_id') and active_job.get() is None:
         return public(Jobs(store).get(entry['job_id']))
     if not claimed or not approved:

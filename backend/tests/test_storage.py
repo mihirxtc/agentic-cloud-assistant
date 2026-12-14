@@ -124,9 +124,12 @@ def test_schema_v1_upgrade_preserves_history_and_backs_up_database(tmp_path):
         assert connection.execute("PRAGMA user_version").fetchone()[0] == 1
         assert connection.execute("SELECT execution_id FROM executions").fetchone()[0] == "old"
     with sqlite3.connect(store.path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == 7
         assert connection.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM finding_states").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM oidc_states").fetchone()[0] == 0
 
 
 def test_chroma_migration_preserves_source_and_backup(tmp_path):

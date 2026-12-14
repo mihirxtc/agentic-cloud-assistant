@@ -1,6 +1,8 @@
 import ActionReview from '../ui/ActionReview'
 import { decisionArgs, actionMessage } from '../../utils/approval'
 import { verificationMessage } from '../../utils/assessment'
+import { approvalEligibility } from '../../utils/rbac'
+import { useAuth } from '../../contexts/useAuth'
 import { useState, useEffect } from 'react'
 import { callTool } from '../../api/mcpClient'
 import { authFetch } from '../../api/session'
@@ -18,6 +20,7 @@ const PHASE_BADGE = {
 }
 
 function ExecutionInline({ hcl, description, awsRegion, model, onApplyComplete, onDone }) {
+  const { session, canApprove } = useAuth()
   const [proposal, setProposal] = useState(null)
   const [destroyProposal, setDestroyProposal] = useState(null)
   const [decisionKey] = useState(() => crypto.randomUUID())
@@ -183,12 +186,20 @@ function ExecutionInline({ hcl, description, awsRegion, model, onApplyComplete, 
         <div style={{ color: 'var(--error, #f87171)', fontSize: 13 }}>{error}</div>
       )}
 
-      {phase === 'awaiting_approval' && (
-        <div className="aca-row" style={{ gap: 8 }}>
-          <button className="aca-btn-primary" onClick={approve}>Approve &amp; Apply</button>
-          <button className="aca-btn-ghost small" onClick={reject}>Reject</button>
-        </div>
-      )}
+      {phase === 'awaiting_approval' && (() => {
+        const eligibility = approvalEligibility(session, proposal)
+        return (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {!eligibility.allowed && (
+              <div role="note" style={{ color: 'var(--warning)', fontSize: 12 }}>{eligibility.reason}</div>
+            )}
+            <div className="aca-row" style={{ gap: 8 }}>
+              <button className="aca-btn-primary" disabled={!eligibility.allowed} onClick={approve}>Approve &amp; Apply</button>
+              <button className="aca-btn-ghost small" disabled={!canApprove} onClick={reject}>Reject</button>
+            </div>
+          </div>
+        )
+      })()}
 
       {keyFiles.length > 0 && (
         <div style={{
@@ -265,6 +276,7 @@ function ExecutionInline({ hcl, description, awsRegion, model, onApplyComplete, 
 }
 
 export default function TerraformPanel({ model, awsRegion, prefill, onPrefillConsumed, onApplyComplete, }) {
+  const { canPropose } = useAuth()
   const [input,    setInput]    = useState('')
   const [loading,  setLoading]  = useState(false)
   const [result,   setResult]   = useState(null)
@@ -406,8 +418,8 @@ export default function TerraformPanel({ model, awsRegion, prefill, onPrefillCon
             )}
 
             <div>
-              <button className="aca-btn-primary" onClick={() => setShowExec(true)} disabled={showExec || !result.validation?.valid}>
-                🚀 Run Plan & Deploy
+              <button className="aca-btn-primary" onClick={() => setShowExec(true)} disabled={showExec || !result.validation?.valid || !canPropose} title={!canPropose ? 'Operator role required to create Terraform plans' : undefined}>
+                🚀 Run Plan &amp; Deploy
               </button>
             </div>
 

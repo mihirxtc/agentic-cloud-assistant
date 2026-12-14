@@ -371,6 +371,7 @@ def _extract_actors(events: list[dict[str, Any]]) -> dict[str, dict[str, Any] | 
         actor_info = event.get("actor") if isinstance(event.get("actor"), dict) else {}
         record = {
             "operator": actor_info.get("operator") or "unknown",
+            "role": actor_info.get("role") or "unknown",
             "kind": actor_info.get("kind") or "unknown",
             "at": _iso_utc(event.get("at")),
         }
@@ -409,6 +410,7 @@ def _summarize_action(
                 actor_info = event.get("actor") if isinstance(event.get("actor"), dict) else {}
                 actors["reconciler"] = {
                     "operator": actor_info.get("operator") or "unknown",
+                    "role": actor_info.get("role") or "unknown",
                     "kind": actor_info.get("kind") or "unknown",
                     "at": _iso_utc(event.get("at")),
                 }
@@ -424,6 +426,7 @@ def _summarize_action(
             "from": event.get("from"),
             "to": event.get("to"),
             "operator": actor_info.get("operator") or "unknown",
+            "actor_role": actor_info.get("role") or "unknown",
             "actor_kind": actor_info.get("kind") or "unknown",
             "approval_digest": event.get("approval_digest"),
         })

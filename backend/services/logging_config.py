@@ -10,6 +10,7 @@ _SECRET_ENV = (
     "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
     "ANTHROPIC_API_KEY", "GROQ_API_KEY",
     "ACA_OPERATOR_PASSWORD_HASH", "ACA_MCP_TOKEN_SHA256",
+    "ACA_OIDC_CLIENT_SECRET",
 )
 _LABELED_SECRET = re.compile(
     r"""(?ix)
@@ -17,8 +18,10 @@ _LABELED_SECRET = re.compile(
         (?:aws[_-]?)?(?:access[_-]?key[_-]?id|secret[_-]?access[_-]?key|
                        session[_-]?token|security[_-]?token)
         | x-amz-security-token | (?:x-|anthropic_|groq_)?api[_-]?key
-        | (?:x-)?csrf[_-]token | (?:__host-)?aca_session | mcp-session-id
+        | (?:x-)?csrf[_-]token | (?:__host-)?aca_(?:session|oidc_state) | mcp-session-id
         | (?:aca_operator_)?password(?:_hash)? | aca_mcp_token_sha256
+        | (?:aca_oidc_)?client[_-]?secret | code[_-]?verifier
+        | id[_-]?token | access[_-]?token | refresh[_-]?token
     )\b["']?\s*[:=]\s*)
     (?P<value>"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;'"&}\]]+)
     """

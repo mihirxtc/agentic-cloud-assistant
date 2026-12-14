@@ -20,6 +20,8 @@ if __name__ == "__main__":
     configure_logging()
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 import httpx
@@ -69,6 +71,21 @@ from services.terraform_service import (
 )
 
 mcp = FastMCP("agentic-cloud-assistant")
+
+
+class _RBACMiddleware(Middleware):
+    """Enforce role-based permissions on every MCP tool call (HTTP /mcp and in-process)."""
+
+    async def on_call_tool(self, context, call_next):
+        from services.rbac import AuthorizationError, authorize_tool
+        try:
+            authorize_tool(context.message.name, store=get_execution_store())
+        except AuthorizationError as exc:
+            raise ToolError(f"Forbidden: {exc}") from None
+        return await call_next(context)
+
+
+mcp.add_middleware(_RBACMiddleware())
 
 from services.action_identity import actor
 from services.aws_connection import aws_operation, get_connection, require_record_connection, require_scan_connection
