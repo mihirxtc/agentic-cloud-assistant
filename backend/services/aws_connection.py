@@ -1,4 +1,8 @@
-"""Verified, operation-scoped AWS credentials shared by SDK and Terraform calls."""
+"""Verified, operation-scoped AWS credentials shared by SDK and Terraform calls.
+
+Supports single-account server credentials as well as cross-account sts:AssumeRole
+with ExternalId and separate read-only vs. write role ARNs (Phase 4.2).
+"""
 
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -8,11 +12,13 @@ import asyncio
 import inspect
 import os
 import re
+import uuid
 
 import boto3
 from botocore.config import Config
 
 _active_connection = ContextVar('aca_aws_connection', default=None)
+_STS_CONFIG = Config(connect_timeout=5, read_timeout=10, retries={'total_max_attempts': 2})
 
 
 class AWSIdentityError(ValueError):
@@ -51,12 +57,43 @@ class AWSConnection:
             raise AWSIdentityError('AWS account or region differs from the recorded operation. Restore its original connection or create a new plan/scan.')
 
 
-def verify_connection(region='') -> AWSConnection:
-    """Resolve the server credential chain once and verify the exact frozen set."""
+def _call_verify(verifier, region: str, account_id: str = '', access: str = 'read') -> AWSConnection:
+    """Call verifier while preserving single-arg calls for non-registered accounts and test doubles."""
+    clean_account = (account_id or '').strip()
+    if not clean_account or _lookup_registered_account(clean_account) is None:
+        return verifier(region)
+    try:
+        params = inspect.signature(verifier).parameters
+    except (TypeError, ValueError):
+        return verifier(region, account_id=clean_account, access=access)
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if has_var_kw or ('account_id' in params and 'access' in params):
+        return verifier(region, account_id=clean_account, access=access)
+    return verifier(region)
+
+
+def _lookup_registered_account(account_id: str) -> dict | None:
+    if not account_id:
+        return None
+    from services.storage import get_execution_store
+    try:
+        return get_execution_store().get_aws_account(account_id, include_secrets=True)
+    except Exception:
+        return None
+
+
+def verify_connection(region='', *, account_id='', access='read') -> AWSConnection:
+    """Resolve server credentials (or AssumeRole for a registered cross-account target) and verify STS identity."""
+    if access not in ('read', 'write'):
+        raise AWSIdentityError("AWS role access mode must be 'read' or 'write'")
     try:
         region = region or os.getenv('AWS_REGION') or os.getenv('AWS_DEFAULT_REGION') or 'us-east-1'
         if not re.fullmatch(r'[a-z]{2}(?:-[a-z]+)+-\d+', region):
             raise AWSIdentityError('Invalid AWS region')
+        target_account = (account_id or '').strip()
+        if target_account and not re.fullmatch(r'\d{12}', target_account):
+            raise AWSIdentityError('Invalid target AWS account ID')
+
         source = boto3.Session(region_name=region)
         credentials = source.get_credentials()
         if credentials is None:
@@ -64,31 +101,85 @@ def verify_connection(region='') -> AWSConnection:
         frozen = credentials.get_frozen_credentials()
         if not frozen.access_key or not frozen.secret_key:
             raise AWSIdentityError('Server AWS credentials are incomplete')
-        session = boto3.Session(aws_access_key_id=frozen.access_key, aws_secret_access_key=frozen.secret_key,
-                                aws_session_token=frozen.token, region_name=region)
-        caller = session.client('sts', config=Config(connect_timeout=5, read_timeout=10,
-                                                    retries={'total_max_attempts': 2})).get_caller_identity()
+
+        base_session = boto3.Session(
+            aws_access_key_id=frozen.access_key,
+            aws_secret_access_key=frozen.secret_key,
+            aws_session_token=frozen.token,
+            region_name=region,
+        )
+
+        registered = _lookup_registered_account(target_account)
+        if registered is not None:
+            if not registered.get('enabled'):
+                raise AWSIdentityError('Target AWS account is disabled in the account registry')
+            role_arn = registered.get('write_role_arn') if access == 'write' else registered.get('read_role_arn')
+            if not role_arn:
+                raise AWSIdentityError(
+                    'This AWS account is registered as read-only; configure a write_role_arn to authorize mutations'
+                )
+            sts_client = base_session.client('sts', config=_STS_CONFIG)
+            assumed = sts_client.assume_role(
+                RoleArn=role_arn,
+                RoleSessionName=f'aca-{access}-{uuid.uuid4().hex[:8]}',
+                ExternalId=registered['external_id'],
+                DurationSeconds=900,
+            )
+            temp_creds = assumed.get('Credentials') or {}
+            ak = temp_creds.get('AccessKeyId', '')
+            sk = temp_creds.get('SecretAccessKey', '')
+            st = temp_creds.get('SessionToken', '')
+            if not ak or not sk or not st:
+                raise AWSIdentityError('STS AssumeRole returned incomplete temporary credentials')
+            session = boto3.Session(
+                aws_access_key_id=ak,
+                aws_secret_access_key=sk,
+                aws_session_token=st,
+                region_name=region,
+            )
+            caller = session.client('sts', config=_STS_CONFIG).get_caller_identity()
+            account, arn = caller.get('Account', ''), caller.get('Arn', '')
+            partition = session.get_partition_for_region(region)
+            if (
+                account != target_account
+                or not re.fullmatch(r'\d{12}', account)
+                or not arn.startswith(f'arn:{partition}:')
+                or arn.split(':')[4] != account
+            ):
+                raise AWSIdentityError('Assumed role identity did not match the registered AWS account')
+            return AWSConnection(
+                account, region, arn, partition, datetime.now(timezone.utc).isoformat(),
+                session, ak, sk, st,
+            )
+
+        caller = base_session.client('sts', config=_STS_CONFIG).get_caller_identity()
         account, arn = caller.get('Account', ''), caller.get('Arn', '')
-        partition = session.get_partition_for_region(region)
+        partition = base_session.get_partition_for_region(region)
         if not re.fullmatch(r'\d{12}', account) or not arn.startswith(f'arn:{partition}:') or arn.split(':')[4] != account:
             raise AWSIdentityError('AWS returned an invalid account identity')
         pinned = os.getenv('ACA_AWS_ACCOUNT_ID', '').strip()
         if pinned and pinned != account:
             raise AWSIdentityError('Server credentials do not match ACA_AWS_ACCOUNT_ID')
-        return AWSConnection(account, region, arn, partition, datetime.now(timezone.utc).isoformat(),
-                             session, frozen.access_key, frozen.secret_key, frozen.token)
+        if target_account and target_account != account:
+            raise AWSIdentityError('The AWS account changed since browser verification. Verify the connection again before continuing.')
+        return AWSConnection(
+            account, region, arn, partition, datetime.now(timezone.utc).isoformat(),
+            base_session, frozen.access_key, frozen.secret_key, frozen.token,
+        )
     except AWSIdentityError:
         raise
     except Exception:
         raise AWSIdentityError('Unable to verify the server AWS identity. Check credentials, session expiry and STS connectivity.') from None
 
 
-def get_connection(region='') -> AWSConnection:
+def get_connection(region='', *, account_id='', access='read') -> AWSConnection:
     connection = _active_connection.get()
     if connection is None:
-        return verify_connection(region)
+        return _call_verify(verify_connection, region, account_id, access)
     if region and region != connection.region:
         raise AWSIdentityError('A workflow cannot switch AWS regions part-way through an operation')
+    if account_id and account_id != connection.account_id:
+        raise AWSIdentityError('A workflow cannot switch AWS accounts part-way through an operation')
     return connection
 
 
@@ -101,7 +192,7 @@ def require_record_connection(execution_id, region=''):
     expected = entry.get('aws_identity')
     if not isinstance(expected, dict) or not expected.get('region'):
         raise AWSIdentityError('This execution has no verified AWS identity. Legacy apply/destroy is blocked; create a new reviewed plan.')
-    connection = get_connection(region or expected['region'])
+    connection = get_connection(region or expected['region'], account_id=expected.get('account_id', ''))
     connection.require_identity(expected)
     return connection
 
@@ -115,7 +206,7 @@ def require_scan_connection(scan_id, region=''):
         expected = record['aws_identity']
     except (KeyError, TypeError):
         raise AWSIdentityError('A recorded, verified scan is required for this action') from None
-    connection = get_connection(region or expected['region'])
+    connection = get_connection(region or expected['region'], account_id=expected.get('account_id', ''))
     connection.require_identity(expected)
     return connection
 
@@ -157,10 +248,12 @@ def aws_operation(region_parameter='region', *, execution=False, scan=False, mut
                 except KeyError:
                     raise AWSIdentityError('A recorded, verified scan is required for this action') from None
                 region = region or expected['region']
-            connection = verify_connection(region)
+            expected_account = values.get('expected_account_id', '')
+            target_account = (expected.get('account_id', '') if isinstance(expected, dict) else '') or expected_account
+            access = 'write' if mutating else 'read'
+            connection = _call_verify(verify_connection, region, target_account, access)
             if expected:
                 connection.require_identity(expected)
-            expected_account = values.get('expected_account_id', '')
             if expected_account and expected_account != connection.account_id:
                 raise AWSIdentityError('The AWS account changed since browser verification. Verify the connection again before continuing.')
             return connection

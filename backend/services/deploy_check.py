@@ -308,6 +308,42 @@ def validate_deployment(
         errors.append(str(exc))
         checks["retention"] = "failed"
 
+    # 7. Scheduler & webhook notification settings (Phase 4.2)
+    sched_ok = True
+    raw_sched = env.get("ACA_SCHEDULER_ENABLED", "false").strip().lower()
+    if raw_sched not in ("true", "false"):
+        errors.append("ACA_SCHEDULER_ENABLED must be true or false")
+        sched_ok = False
+    wh_keys = (
+        "ACA_WEBHOOK_URL",
+        "ACA_WEBHOOK_FORMAT",
+        "ACA_WEBHOOK_SECRET",
+        "ACA_WEBHOOK_TIMEOUT_SECONDS",
+        "ACA_WEBHOOK_ALLOW_INSECURE_HTTP",
+    )
+    saved_wh = {k: os.environ.get(k) for k in wh_keys}
+    try:
+        for k in wh_keys:
+            if k in env:
+                os.environ[k] = env[k]
+            else:
+                os.environ.pop(k, None)
+        from services.notifications import WebhookConfig
+        wh = WebhookConfig.from_env()
+        if mode == "production" and wh.configured and wh.allow_insecure_http:
+            errors.append("ACA_WEBHOOK_ALLOW_INSECURE_HTTP must be false in production mode")
+            sched_ok = False
+    except ValueError as exc:
+        errors.append(str(exc))
+        sched_ok = False
+    finally:
+        for k, prev in saved_wh.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
+    checks["automation"] = "ok" if sched_ok else "failed"
+
     return {
         "ok": not errors,
         "mode": mode,

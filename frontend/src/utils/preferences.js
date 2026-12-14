@@ -5,11 +5,16 @@ export function browserStorage() {
 export const DEFAULT_PREFERENCES = { model: 'groq', region: 'us-east-1' }
 
 export function sanitizePreferences(value) {
-  return {
+  const result = {
     model: ['groq', 'anthropic', 'ollama'].includes(value?.model) ? value.model : DEFAULT_PREFERENCES.model,
     region: ['us-east-1', 'eu-west-1', 'ap-southeast-1', 'ap-southeast-2'].includes(value?.region)
       ? value.region : DEFAULT_PREFERENCES.region,
   }
+  const accountId = typeof value?.accountId === 'string' ? value.accountId.trim() : ''
+  if (/^\d{12}$/.test(accountId)) {
+    result.accountId = accountId
+  }
+  return result
 }
 
 export function readPreferences(storage) {

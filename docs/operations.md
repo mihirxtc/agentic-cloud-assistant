@@ -149,11 +149,12 @@ in the non-root web API. Only the trusted runner mounts `terraform_workdirs` at
 receives one workspace subpath. A private `runner_credentials` volume is mounted
 read-only in the API/background worker/runner; it is absent from Terraform job containers. Outside Docker, API defaults
 remain `backend/data` and `backend/chroma_db`; Terraform still requires the runner.
-`ACA_DATA_DIR` and `CHROMA_DB_PATH` configure API storage. SQLite uses schema version 7, including
+`ACA_DATA_DIR` and `CHROMA_DB_PATH` configure API storage. SQLite uses schema version 8, including
 server sessions (with role and auth source), RBAC `users`, role-scoped `audit_events`,
-short-lived `oidc_states`, login throttling, scan provenance, idempotency requests, target
-locks, execution transition events, durable jobs, and operator finding lifecycle
-states (`finding_states`). Upgrading a version-1 through version-6 database first
+short-lived `oidc_states`, cross-account `aws_accounts` (`AssumeRole` + `ExternalId`),
+`scheduled_jobs`, `notification_deliveries`, login throttling, scan provenance, idempotency
+requests, target locks, execution transition events, durable jobs, and operator finding
+lifecycle states (`finding_states`). Upgrading a version-1 through version-7 database first
 creates a SQLite snapshot under `data/backups/schema-vN-*.sqlite3`, preserving
 execution history, sessions, and existing records.
 Durable jobs, worker claims and progress are persisted in this database. See Background jobs below.
@@ -348,6 +349,30 @@ roles and supported server credential sources. Browser/MCP arguments can no long
 override AWS keys. Optional `ACA_AWS_ACCOUNT_ID` pins the server to one account.
 Explicit tool regions take precedence; otherwise the server uses `AWS_REGION`,
 then `AWS_DEFAULT_REGION`, then `us-east-1`.
+
+### Cross-account `AssumeRole` registry, scheduled scans & webhook alerts (Phase 4.2)
+
+Admins can onboard additional AWS accounts via `POST /aws/accounts` (or **Settings → AWS Accounts**)
+using least-privilege `sts:AssumeRole` with a mandatory `ExternalId` (auto-generated and revealed once
+on registration, redacted in logs, never returned by `GET /aws/accounts`):
+
+- **Separate read-only vs. write roles:** Read operations (`full_aws_scan`, `estimate_costs`, chat,
+  `/auth/aws-identity`) assume `read_role_arn` (15-minute temporary session, `DurationSeconds=900`).
+  Approved mutations (`run_terraform_apply_mcp`, `agent_approve`, worker `_approved_action`) assume
+  `write_role_arn`. Accounts registered without `write_role_arn` are strictly read-only and refuse
+  mutations fail-closed.
+- **Per-request `expected_account_id` verification:** Assumed credentials are verified with
+  `sts:GetCallerIdentity` against the registered 12-digit `account_id` and partition before any
+  service call, and `aws_cache` keys include `(partition, account_id, region, arn)`.
+- **Opt-in scheduled background scans (`ACA_SCHEDULER_ENABLED=true`):** Operators (`operator+`) can
+  schedule recurring read-only `full_aws_scan` or `estimate_costs` jobs (`POST /schedules`, interval
+  5–10080 minutes). `job_worker.py` atomically claims due schedules inside a SQLite write lock so
+  multiple workers never enqueue duplicates. Mutating operations cannot be scheduled.
+- **Webhook notifications (`ACA_WEBHOOK_URL`, `ACA_WEBHOOK_FORMAT=generic|slack`, optional `ACA_WEBHOOK_SECRET`):**
+  Completed scheduled scans alert only on **new active** (non-suppressed) `HIGH` findings, and cost
+  schedules alert on AWS Budget alerts (`exceeded`/`forecast_exceeded`/`warning`) and completed-month
+  cost anomalies (`cost_anomaly_pct`). Payloads are secret-redacted, optionally signed with
+  `X-ACA-Signature: sha256=<hmac>`, and recorded in `notification_deliveries` (`GET /notifications`).
 
 The browser verifies identity on login, region changes and explicit re-verification.
 It displays account ID/region and clears old views when the identity scope changes.

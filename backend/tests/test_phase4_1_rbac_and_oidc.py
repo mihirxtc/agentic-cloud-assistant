@@ -83,7 +83,7 @@ def test_schema_v6_upgrade_backs_up_and_preserves_legacy_five_column_sessions(tm
         assert db.execute("PRAGMA user_version").fetchone()[0] == 6
 
     with sqlite3.connect(store.path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 8
         tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         assert {"users", "audit_events", "oidc_states"}.issubset(tables)
 

@@ -2,6 +2,58 @@
 
 Updated: **14 December 2026** (UTC).
 
+## Cross-account `AssumeRole` registry, scheduled background scans & webhooks (Phase 4.2) — 14 December 2026
+
+Completed Phase 4.2 (wrapping up all planned roadmap features through Phase 4) on branch
+`phase-4-2-cross-account-and-schedules` (from `main` `832f7be`), adding multi-account AWS
+onboarding, opt-in recurring read-only scans, and signed webhook notifications while
+preserving single-account defaults and all Step 6–8 / Phase 4.1 safety guardrails:
+
+- **SQLite schema v8 (`backend/services/storage.py`):**
+  - Added automatic pre-upgrade snapshot backup (`data/backups/schema-v{1..7}-*.sqlite3`,
+    mode `0600`) and three new tables: `aws_accounts`, `scheduled_jobs`, and
+    `notification_deliveries`.
+  - Enforced 12-digit `account_id`, IAM role ARN account/partition parity, mandatory
+    `ExternalId` (auto-generated and revealed once on creation/rotation, never returned by
+    list endpoints), read-only scheduled operation allowlist (`full_aws_scan`,
+    `estimate_costs`), active-schedule deletion protection, and atomic
+    `claim_due_schedule` lease advancement.
+- **Cross-account `sts:AssumeRole` & separate read/write roles (`backend/services/aws_connection.py`, `backend/services/job_worker.py`, `backend/http_app.py`):**
+  - Extended `verify_connection(region, account_id=..., access='read'|'write')` to assume
+    `read_role_arn` for read-only operations and `write_role_arn` for approved mutations
+    (`DurationSeconds=900` + `ExternalId`), verifying `sts:GetCallerIdentity` matches the
+    registered account ID and partition before any service call. Read-only onboarded
+    accounts (no `write_role_arn`) and disabled accounts fail closed.
+  - Updated `GET /auth/aws-identity?region=&account_id=` and added authenticated,
+    RBAC-enforced REST routes for `/aws/accounts` (`admin` write, `viewer+` read),
+    `/schedules` (`operator+` write, `viewer+` read), and `/notifications` (`viewer+` read),
+    plus Nginx/Vite proxy routes.
+- **Opt-in scheduler & signed webhook alerts (`backend/services/scheduler.py`, `backend/services/notifications.py`, `backend/services/deploy_check.py`, `backend/services/logging_config.py`):**
+  - Added `process_due_schedules` (opt-in via `ACA_SCHEDULER_ENABLED=true`) hooked into
+    `job_worker.run_once` so due read-only scans/cost checks enqueue once without duplicates.
+  - Added `evaluate_schedule_notifications` and `deliver_webhook` supporting `generic` and
+    `slack` payloads, HMAC-SHA256 signing (`ACA_WEBHOOK_SECRET` → `X-ACA-Signature`),
+    deduplicated alerting on new active (non-suppressed) `HIGH` findings, AWS Budget alerts,
+    and completed-month cost anomalies. Extended `deploy_check.py` and `logging_config.py`
+    to validate automation settings and redact `external_id` / `ACA_WEBHOOK_SECRET`.
+- **Frontend UI (`frontend/src/api/awsAccounts.js`, `frontend/src/api/awsIdentity.js`, `frontend/src/utils/preferences.js`, `frontend/src/contexts/ApiKeyContext.jsx`, `frontend/src/components/SettingsModal.jsx`):**
+  - Added target AWS account selection to Settings & `ApiKeyContext` (persisting only valid
+    12-digit `accountId`), admin cross-account onboarding with one-time `ExternalId` reveal,
+    and operator+ schedule management + recent notification delivery view.
+- **Verification (14 December 2026):**
+  - **Backend:** New Phase 4.2 suite (`tests/test_phase4_2_cross_account_and_schedules.py`:
+    **6/6 passed**), plus `test_aws_connection`, `test_jobs`, `test_storage`, `test_actions`,
+    `test_phase4_1_rbac_and_oidc`, `test_phase3_1_scanners_and_lifecycle`, `test_workflow`,
+    and `test_deploy_ops` (**151/151 passed** in 10.44s) and `python -m compileall -q` passed.
+  - **Scripts & hygiene:** `.venv/bin/python -m unittest discover -s scripts/tests -v`
+    passed (**14/14**); `git diff --check` passed.
+  - **Frontend:** `npm run lint` (0 warnings), `npm test` (**51/51**, including new
+    `tests/crossAccount.test.js`), and `npm run build` (**0 warnings**, `72.84 kB` main
+    bundle) all passed.
+- **Remaining v1 release gates:**
+  - Live sandbox AWS acceptance (`P0.3`, specification in `docs/sandbox-acceptance.md`).
+  - Clean-host release rehearsal & v1.0.0 tag (`P1.4`, procedure in `docs/release-checklist.md`).
+
 ## Multi-user RBAC, two-person approval & optional OIDC/SSO (Phase 4.1) — 14 December 2026
 
 Completed Phase 4.1 on branch `phase-4-1-rbac-and-oidc` (from `main` `cc5aa60`), upgrading
