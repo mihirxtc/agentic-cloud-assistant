@@ -17,11 +17,13 @@ from services.auth import (
     AuthenticationMiddleware,
     password_hash,
 )
-from services.aws_connection import AWSIdentityError, verify_connection
+from services.aws_connection import AWSIdentityError, _call_verify, verify_connection
 from services.execution_service import get_key_file
+from services.notifications import WebhookConfig
 from services.oidc import OIDCAuthorizationError, OIDCConfig, OIDCError, OIDCService
 from services.rbac import AuthorizationError, permissions_for_role, require_role
 from services.readiness import check_readiness
+from services.scheduler import scheduler_enabled
 from services.storage import get_execution_store
 
 
@@ -58,6 +60,53 @@ class UpdateUserInput(BaseModel):
     email: str | None = Field(default=None, max_length=256)
     display_name: str | None = Field(default=None, max_length=128)
     disabled: bool | None = Field(default=None)
+
+
+class CreateAwsAccountInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    account_id: str = Field(min_length=12, max_length=12)
+    display_name: str = Field(min_length=1, max_length=128)
+    read_role_arn: str = Field(min_length=20, max_length=600)
+    write_role_arn: str = Field(default="", max_length=600)
+    external_id: str = Field(default="", max_length=256)
+    default_region: str = Field(default="us-east-1", max_length=64)
+    enabled: bool = Field(default=True)
+
+
+class UpdateAwsAccountInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    display_name: str | None = Field(default=None, min_length=1, max_length=128)
+    read_role_arn: str | None = Field(default=None, min_length=20, max_length=600)
+    write_role_arn: str | None = Field(default=None, max_length=600)
+    external_id: str | None = Field(default=None, min_length=8, max_length=256)
+    rotate_external_id: bool = Field(default=False)
+    default_region: str | None = Field(default=None, max_length=64)
+    enabled: bool | None = Field(default=None)
+
+
+class CreateScheduleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=128)
+    operation: str = Field(min_length=1, max_length=64)
+    account_id: str = Field(default="", max_length=12)
+    region: str = Field(default="us-east-1", max_length=64)
+    interval_minutes: int = Field(default=60, ge=5, le=10080)
+    enabled: bool = Field(default=True)
+    notify_on_new_high: bool = Field(default=True)
+    notify_on_budget_alert: bool = Field(default=True)
+    cost_anomaly_pct: float | None = Field(default=None, ge=1.0, le=1000.0)
+    run_immediately: bool = Field(default=False)
+
+
+class UpdateScheduleInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    interval_minutes: int | None = Field(default=None, ge=5, le=10080)
+    enabled: bool | None = Field(default=None)
+    notify_on_new_high: bool | None = Field(default=None)
+    notify_on_budget_alert: bool | None = Field(default=None)
+    cost_anomaly_pct: float | None = Field(default=None, ge=1.0, le=1000.0)
+    clear_cost_anomaly_pct: bool = Field(default=False)
 
 
 def create_app():
@@ -383,6 +432,16 @@ def create_app():
 
     @app.get("/auth/config", tags=["Configuration"])
     def configuration_status():
+        try:
+            sched_on = scheduler_enabled()
+        except ValueError:
+            sched_on = False
+        try:
+            wh_cfg = WebhookConfig.from_env()
+            wh_on = wh_cfg.configured
+            wh_fmt = wh_cfg.format
+        except ValueError:
+            wh_on, wh_fmt = False, "generic"
         return {
             "providers": {
                 "groq": bool(os.getenv("GROQ_API_KEY", "").strip()),
@@ -393,19 +452,221 @@ def create_app():
                 "credential_source": "server",
                 "identity_verified": False,
                 "region": os.getenv("AWS_DEFAULT_REGION", "us-east-1"),
+                "registered_accounts": len(store.list_aws_accounts(enabled_only=True)),
             },
             "auth": {
                 "require_distinct_approver": auth.config.require_distinct_approver,
                 "oidc_enabled": app.state.oidc_service.config.enabled,
             },
+            "automation": {
+                "scheduler_enabled": sched_on,
+                "webhook_configured": wh_on,
+                "webhook_format": wh_fmt if wh_on else None,
+            },
         }
 
     @app.get("/auth/aws-identity", tags=["Configuration"])
-    def aws_identity(region: str = ""):
+    def aws_identity(region: str = "", account_id: str = ""):
         try:
-            return {"aws_identity": verify_connection(region).identity}
+            conn = _call_verify(verify_connection, region, account_id, "read")
+            clean_target = (account_id or "").strip()
+            if clean_target and conn.account_id != clean_target:
+                raise AWSIdentityError("Verified AWS credentials do not match the requested account_id")
+            return {"aws_identity": conn.identity}
         except AWSIdentityError as error:
             raise HTTPException(status_code=503, detail=str(error)) from None
+
+    @app.get("/aws/accounts", tags=["AWS Accounts"], summary="List registered cross-account AssumeRole targets")
+    def list_aws_accounts(enabled_only: bool = False):
+        accounts = store.list_aws_accounts(enabled_only=bool(enabled_only))
+        return {"accounts": accounts, "count": len(accounts)}
+
+    @app.post("/aws/accounts", tags=["AWS Accounts"], status_code=201, summary="Register a cross-account AWS AssumeRole target (admin only)")
+    def register_aws_account(body: CreateAwsAccountInput):
+        who = _require("admin", "POST /aws/accounts")
+        try:
+            created = store.register_aws_account(
+                body.account_id,
+                body.display_name,
+                body.read_role_arn,
+                write_role_arn=body.write_role_arn,
+                external_id=body.external_id,
+                default_region=body.default_region,
+                enabled=body.enabled,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        store.record_audit_event(
+            "aws_account_registered",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"aws_account:{created['account_id']}",
+            detail=f"write_enabled={created['write_enabled']},region={created['default_region']}",
+        )
+        return created
+
+    @app.patch("/aws/accounts/{account_id}", tags=["AWS Accounts"], summary="Update a registered cross-account AWS target (admin only)")
+    def update_aws_account(account_id: str, body: UpdateAwsAccountInput):
+        who = _require("admin", f"PATCH /aws/accounts/{account_id}")
+        if (
+            body.display_name is None
+            and body.read_role_arn is None
+            and body.write_role_arn is None
+            and body.external_id is None
+            and not body.rotate_external_id
+            and body.default_region is None
+            and body.enabled is None
+        ):
+            raise HTTPException(status_code=400, detail="Supply at least one field to update")
+        try:
+            updated = store.update_aws_account(
+                account_id,
+                display_name=body.display_name,
+                read_role_arn=body.read_role_arn,
+                write_role_arn=body.write_role_arn,
+                external_id=body.external_id,
+                rotate_external_id=body.rotate_external_id,
+                default_region=body.default_region,
+                enabled=body.enabled,
+            )
+        except KeyError:
+            raise HTTPException(status_code=404, detail="AWS account does not exist") from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        store.record_audit_event(
+            "aws_account_updated",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"aws_account:{updated['account_id']}",
+            detail=f"enabled={updated['enabled']},write_enabled={updated['write_enabled']}",
+        )
+        return updated
+
+    @app.delete("/aws/accounts/{account_id}", tags=["AWS Accounts"], summary="Remove a registered cross-account AWS target (admin only)")
+    def delete_aws_account(account_id: str):
+        who = _require("admin", f"DELETE /aws/accounts/{account_id}")
+        try:
+            deleted = store.delete_aws_account(account_id)
+        except ValueError as error:
+            raise HTTPException(status_code=409, detail=str(error)) from None
+        if not deleted:
+            raise HTTPException(status_code=404, detail="AWS account does not exist")
+        store.record_audit_event(
+            "aws_account_deleted",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"aws_account:{account_id.strip()}",
+        )
+        return {"account_id": account_id.strip(), "deleted": True}
+
+    @app.get("/schedules", tags=["Schedules"], summary="List opt-in scheduled read-only scan and cost jobs")
+    def list_schedules():
+        try:
+            enabled_flag = scheduler_enabled()
+        except ValueError:
+            enabled_flag = False
+        schedules = store.list_schedules()
+        return {"scheduler_enabled": enabled_flag, "schedules": schedules, "count": len(schedules)}
+
+    @app.post("/schedules", tags=["Schedules"], status_code=201, summary="Create a scheduled read-only scan or cost job (operator+)")
+    def create_schedule(body: CreateScheduleInput):
+        who = _require("operator", "POST /schedules")
+        try:
+            created = store.create_schedule(
+                body.name,
+                body.operation,
+                account_id=body.account_id,
+                region=body.region,
+                interval_minutes=body.interval_minutes,
+                enabled=body.enabled,
+                notify_on_new_high=body.notify_on_new_high,
+                notify_on_budget_alert=body.notify_on_budget_alert,
+                cost_anomaly_pct=body.cost_anomaly_pct,
+                run_immediately=body.run_immediately,
+                created_by=who["operator"],
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        store.record_audit_event(
+            "schedule_created",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"schedule:{created['schedule_id']}",
+            detail=f"op={created['operation']},account={created['account_id'] or 'default'},interval={created['interval_minutes']}m",
+        )
+        return created
+
+    @app.patch("/schedules/{schedule_id}", tags=["Schedules"], summary="Update a scheduled read-only job (operator+)")
+    def update_schedule(schedule_id: str, body: UpdateScheduleInput):
+        who = _require("operator", f"PATCH /schedules/{schedule_id}")
+        try:
+            updated = store.update_schedule(
+                schedule_id,
+                name=body.name,
+                interval_minutes=body.interval_minutes,
+                enabled=body.enabled,
+                notify_on_new_high=body.notify_on_new_high,
+                notify_on_budget_alert=body.notify_on_budget_alert,
+                cost_anomaly_pct=body.cost_anomaly_pct,
+                clear_cost_anomaly_pct=body.clear_cost_anomaly_pct,
+            )
+        except KeyError:
+            raise HTTPException(status_code=404, detail="Schedule does not exist") from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        store.record_audit_event(
+            "schedule_updated",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"schedule:{updated['schedule_id']}",
+            detail=f"enabled={updated['enabled']},interval={updated['interval_minutes']}m",
+        )
+        return updated
+
+    @app.delete("/schedules/{schedule_id}", tags=["Schedules"], summary="Delete a scheduled job (operator+)")
+    def delete_schedule(schedule_id: str):
+        who = _require("operator", f"DELETE /schedules/{schedule_id}")
+        deleted = store.delete_schedule(schedule_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Schedule does not exist")
+        store.record_audit_event(
+            "schedule_deleted",
+            outcome="allowed",
+            actor_name=who["operator"],
+            actor_role=who["role"],
+            actor_kind=who["kind"],
+            resource=f"schedule:{schedule_id.strip()}",
+        )
+        return {"schedule_id": schedule_id.strip(), "deleted": True}
+
+    @app.get("/notifications", tags=["Schedules"], summary="List recent webhook notification deliveries")
+    def list_notifications(limit: int = 50, schedule_id: str = "", account_id: str = ""):
+        try:
+            wh_cfg = WebhookConfig.from_env()
+            wh_on, wh_fmt = wh_cfg.configured, wh_cfg.format
+        except ValueError:
+            wh_on, wh_fmt = False, "generic"
+        deliveries = store.list_notification_deliveries(
+            limit=limit,
+            schedule_id=schedule_id,
+            account_id=account_id,
+        )
+        return {
+            "webhook_configured": wh_on,
+            "webhook_format": wh_fmt if wh_on else None,
+            "deliveries": deliveries,
+            "count": len(deliveries),
+        }
 
     @app.get("/health", tags=["Health"], summary="Process liveness")
     def health():

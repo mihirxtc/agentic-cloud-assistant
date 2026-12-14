@@ -56,9 +56,9 @@ class ExecutionStore:
             with self._connection() as connection:
                 os.chmod(self.path, 0o600)
                 version = connection.execute("PRAGMA user_version").fetchone()[0]
-                if version not in (0, 1, 2, 3, 4, 5, 6, 7):
+                if version not in (0, 1, 2, 3, 4, 5, 6, 7, 8):
                     raise RuntimeError("Unsupported application database schema")
-                if version in (1, 2, 3, 4, 5, 6):
+                if version in (1, 2, 3, 4, 5, 6, 7):
                     backups = self.data_dir / "backups"
                     backups.mkdir(exist_ok=True, mode=0o700)
                     backup = backups / f"schema-v{version}-{uuid.uuid4().hex}.sqlite3"
@@ -161,6 +161,61 @@ class ExecutionStore:
                     "expires_at TEXT)"
                 )
                 connection.execute("CREATE INDEX IF NOT EXISTS finding_states_state ON finding_states(state, expires_at)")
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS aws_accounts ("
+                    "account_id TEXT PRIMARY KEY, "
+                    "display_name TEXT NOT NULL, "
+                    "read_role_arn TEXT NOT NULL, "
+                    "write_role_arn TEXT NOT NULL DEFAULT '', "
+                    "external_id TEXT NOT NULL, "
+                    "default_region TEXT NOT NULL DEFAULT 'us-east-1', "
+                    "partition TEXT NOT NULL DEFAULT 'aws', "
+                    "enabled INTEGER NOT NULL DEFAULT 1, "
+                    "created_at TEXT NOT NULL, "
+                    "updated_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS scheduled_jobs ("
+                    "schedule_id TEXT PRIMARY KEY, "
+                    "name TEXT NOT NULL, "
+                    "operation TEXT NOT NULL, "
+                    "account_id TEXT NOT NULL DEFAULT '', "
+                    "region TEXT NOT NULL DEFAULT 'us-east-1', "
+                    "interval_minutes INTEGER NOT NULL, "
+                    "enabled INTEGER NOT NULL DEFAULT 1, "
+                    "notify_on_new_high INTEGER NOT NULL DEFAULT 1, "
+                    "notify_on_budget_alert INTEGER NOT NULL DEFAULT 1, "
+                    "cost_anomaly_pct REAL, "
+                    "next_run_at REAL NOT NULL, "
+                    "last_run_at REAL, "
+                    "last_job_id TEXT, "
+                    "last_status TEXT, "
+                    "last_notified_at REAL, "
+                    "last_high_finding_ids TEXT NOT NULL DEFAULT '[]', "
+                    "created_by TEXT NOT NULL DEFAULT '', "
+                    "created_at TEXT NOT NULL, "
+                    "updated_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS scheduled_jobs_due ON scheduled_jobs(enabled, next_run_at)"
+                )
+                connection.execute(
+                    "CREATE TABLE IF NOT EXISTS notification_deliveries ("
+                    "delivery_id TEXT PRIMARY KEY, "
+                    "schedule_id TEXT NOT NULL DEFAULT '', "
+                    "job_id TEXT NOT NULL DEFAULT '', "
+                    "account_id TEXT NOT NULL DEFAULT '', "
+                    "region TEXT NOT NULL DEFAULT '', "
+                    "event_type TEXT NOT NULL, "
+                    "severity TEXT NOT NULL DEFAULT 'HIGH', "
+                    "status TEXT NOT NULL, "
+                    "http_status INTEGER, "
+                    "summary TEXT NOT NULL DEFAULT '', "
+                    "recorded_at TEXT NOT NULL)"
+                )
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS notification_deliveries_time ON notification_deliveries(recorded_at DESC)"
+                )
                 if version in (1, 2, 3, 4):
                     import time
                     for (payload,) in connection.execute('SELECT payload FROM executions').fetchall():
@@ -178,7 +233,7 @@ class ExecutionStore:
                         if entry['status'] == 'applying':
                             entry['status'] = 'uncertain'
                         connection.execute('UPDATE executions SET payload=? WHERE execution_id=?', (json.dumps(entry), entry['execution_id']))
-                connection.execute("PRAGMA user_version = 7")
+                connection.execute("PRAGMA user_version = 8")
                 if not connection.execute(
                     "SELECT 1 FROM metadata WHERE key = 'legacy_history_imported'"
                 ).fetchone():
@@ -1264,6 +1319,635 @@ class ExecutionStore:
             rec["finding_id"]: rec
             for rec in self.list_finding_states(include_expired=False, now=now)
         }
+
+    # ── Cross-account AWS registry, scheduled jobs & notifications (Schema v8) ──
+
+    _ACCOUNT_ID_RE = re.compile(r"^\d{12}$")
+    _REGION_RE = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d+$")
+    _ROLE_ARN_RE = re.compile(r"^arn:(aws|aws-cn|aws-us-gov):iam::(\d{12}):role/[\w+=,.@/-]{1,512}$")
+    SCHEDULED_OPERATIONS = ("full_aws_scan", "estimate_costs")
+
+    @classmethod
+    def _validate_account_id(cls, account_id: str) -> str:
+        clean = (account_id or "").strip() if isinstance(account_id, str) else ""
+        if not cls._ACCOUNT_ID_RE.fullmatch(clean):
+            raise ValueError("account_id must be a 12-digit AWS account ID")
+        return clean
+
+    @classmethod
+    def _validate_region(cls, region: str) -> str:
+        clean = (region or "").strip() if isinstance(region, str) else ""
+        if not cls._REGION_RE.fullmatch(clean):
+            raise ValueError("region must be a valid AWS region (e.g. us-east-1)")
+        return clean
+
+    @classmethod
+    def _validate_role_arn(cls, arn: str, expected_account_id: str, *, label: str) -> tuple[str, str]:
+        clean = (arn or "").strip() if isinstance(arn, str) else ""
+        match = cls._ROLE_ARN_RE.fullmatch(clean)
+        if not match:
+            raise ValueError(f"{label} must be a valid AWS IAM role ARN")
+        partition, arn_account = match.group(1), match.group(2)
+        if arn_account != expected_account_id:
+            raise ValueError(f"{label} account ID ({arn_account}) must match account_id ({expected_account_id})")
+        return clean, partition
+
+    @staticmethod
+    def _validate_external_id(external_id: str) -> str:
+        clean = (external_id or "").strip() if isinstance(external_id, str) else ""
+        if not clean:
+            return secrets.token_urlsafe(24)
+        if not 8 <= len(clean) <= 256 or any(ch.isspace() for ch in clean):
+            raise ValueError("external_id must be 8-256 non-whitespace characters")
+        return clean
+
+    @staticmethod
+    def _aws_account_row_to_dict(row, *, include_secrets: bool = False) -> dict:
+        data = {
+            "account_id": row[0],
+            "display_name": row[1],
+            "read_role_arn": row[2],
+            "write_role_arn": row[3],
+            "write_enabled": bool(row[3]),
+            "external_id_configured": bool(row[4]),
+            "default_region": row[5],
+            "partition": row[6],
+            "enabled": bool(row[7]),
+            "created_at": row[8],
+            "updated_at": row[9],
+        }
+        if include_secrets:
+            data["external_id"] = row[4]
+        return data
+
+    def register_aws_account(
+        self,
+        account_id: str,
+        display_name: str,
+        read_role_arn: str,
+        *,
+        write_role_arn: str = "",
+        external_id: str = "",
+        default_region: str = "us-east-1",
+        enabled: bool = True,
+    ) -> dict:
+        clean_id = self._validate_account_id(account_id)
+        clean_name = (display_name or "").strip() if isinstance(display_name, str) else ""
+        if not clean_name or len(clean_name) > 128:
+            raise ValueError("display_name must be 1-128 characters")
+        clean_region = self._validate_region(default_region)
+        clean_read_arn, partition = self._validate_role_arn(read_role_arn, clean_id, label="read_role_arn")
+        clean_write_arn = ""
+        if write_role_arn and write_role_arn.strip():
+            clean_write_arn, write_partition = self._validate_role_arn(write_role_arn, clean_id, label="write_role_arn")
+            if write_partition != partition:
+                raise ValueError("write_role_arn partition must match read_role_arn partition")
+        clean_ext = self._validate_external_id(external_id)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM aws_accounts WHERE account_id = ?", (clean_id,)).fetchone():
+                raise ValueError(f"AWS account '{clean_id}' is already registered")
+            connection.execute(
+                "INSERT INTO aws_accounts "
+                "(account_id, display_name, read_role_arn, write_role_arn, external_id, "
+                "default_region, partition, enabled, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    clean_id,
+                    clean_name,
+                    clean_read_arn,
+                    clean_write_arn,
+                    clean_ext,
+                    clean_region,
+                    partition,
+                    1 if enabled else 0,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = connection.execute(
+                "SELECT account_id, display_name, read_role_arn, write_role_arn, external_id, "
+                "default_region, partition, enabled, created_at, updated_at "
+                "FROM aws_accounts WHERE account_id = ?",
+                (clean_id,),
+            ).fetchone()
+            connection.commit()
+        return self._aws_account_row_to_dict(row, include_secrets=True)
+
+    def get_aws_account(self, account_id: str, *, include_secrets: bool = False) -> dict | None:
+        clean = (account_id or "").strip() if isinstance(account_id, str) else ""
+        if not clean:
+            return None
+        self.initialize()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT account_id, display_name, read_role_arn, write_role_arn, external_id, "
+                "default_region, partition, enabled, created_at, updated_at "
+                "FROM aws_accounts WHERE account_id = ?",
+                (clean,),
+            ).fetchone()
+        return self._aws_account_row_to_dict(row, include_secrets=include_secrets) if row else None
+
+    def list_aws_accounts(self, *, enabled_only: bool = False) -> list[dict]:
+        self.initialize()
+        with self._connection() as connection:
+            query = (
+                "SELECT account_id, display_name, read_role_arn, write_role_arn, external_id, "
+                "default_region, partition, enabled, created_at, updated_at "
+                "FROM aws_accounts "
+                + ("WHERE enabled = 1 " if enabled_only else "")
+                + "ORDER BY display_name, account_id"
+            )
+            rows = connection.execute(query).fetchall()
+        return [self._aws_account_row_to_dict(row, include_secrets=False) for row in rows]
+
+    def update_aws_account(
+        self,
+        account_id: str,
+        *,
+        display_name: str | None = None,
+        read_role_arn: str | None = None,
+        write_role_arn: str | None = None,
+        external_id: str | None = None,
+        rotate_external_id: bool = False,
+        default_region: str | None = None,
+        enabled: bool | None = None,
+    ) -> dict:
+        clean_id = self._validate_account_id(account_id)
+        self.initialize()
+        reveal_ext = False
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT account_id, display_name, read_role_arn, write_role_arn, external_id, "
+                "default_region, partition, enabled, created_at, updated_at "
+                "FROM aws_accounts WHERE account_id = ?",
+                (clean_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"AWS account '{clean_id}' does not exist")
+            new_name = row[1]
+            if display_name is not None:
+                clean_name = display_name.strip()
+                if not clean_name or len(clean_name) > 128:
+                    raise ValueError("display_name must be 1-128 characters")
+                new_name = clean_name
+            new_read_arn, new_partition = row[2], row[6]
+            if read_role_arn is not None:
+                new_read_arn, new_partition = self._validate_role_arn(read_role_arn, clean_id, label="read_role_arn")
+            new_write_arn = row[3]
+            if write_role_arn is not None:
+                if write_role_arn.strip():
+                    new_write_arn, write_part = self._validate_role_arn(write_role_arn, clean_id, label="write_role_arn")
+                    if write_part != new_partition:
+                        raise ValueError("write_role_arn partition must match read_role_arn partition")
+                else:
+                    new_write_arn = ""
+            new_ext = row[4]
+            if rotate_external_id:
+                new_ext = secrets.token_urlsafe(24)
+                reveal_ext = True
+            elif external_id is not None:
+                new_ext = self._validate_external_id(external_id)
+                reveal_ext = True
+            new_region = self._validate_region(default_region) if default_region is not None else row[5]
+            new_enabled = bool(enabled) if enabled is not None else bool(row[7])
+            now_iso = datetime.now(timezone.utc).isoformat()
+            connection.execute(
+                "UPDATE aws_accounts SET display_name = ?, read_role_arn = ?, write_role_arn = ?, "
+                "external_id = ?, default_region = ?, partition = ?, enabled = ?, updated_at = ? "
+                "WHERE account_id = ?",
+                (
+                    new_name,
+                    new_read_arn,
+                    new_write_arn,
+                    new_ext,
+                    new_region,
+                    new_partition,
+                    1 if new_enabled else 0,
+                    now_iso,
+                    clean_id,
+                ),
+            )
+            updated = connection.execute(
+                "SELECT account_id, display_name, read_role_arn, write_role_arn, external_id, "
+                "default_region, partition, enabled, created_at, updated_at "
+                "FROM aws_accounts WHERE account_id = ?",
+                (clean_id,),
+            ).fetchone()
+            connection.commit()
+        return self._aws_account_row_to_dict(updated, include_secrets=reveal_ext)
+
+    def delete_aws_account(self, account_id: str) -> bool:
+        clean_id = self._validate_account_id(account_id)
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            active_sched = connection.execute(
+                "SELECT 1 FROM scheduled_jobs WHERE account_id = ? AND enabled = 1 LIMIT 1",
+                (clean_id,),
+            ).fetchone()
+            if active_sched:
+                raise ValueError("Disable or delete active schedules targeting this AWS account before removing it")
+            cursor = connection.execute("DELETE FROM aws_accounts WHERE account_id = ?", (clean_id,))
+            connection.commit()
+            return cursor.rowcount > 0
+
+    @staticmethod
+    def _schedule_row_to_dict(row) -> dict:
+        try:
+            high_ids = json.loads(row[15]) if row[15] else []
+            if not isinstance(high_ids, list):
+                high_ids = []
+        except ValueError:
+            high_ids = []
+        return {
+            "schedule_id": row[0],
+            "name": row[1],
+            "operation": row[2],
+            "account_id": row[3],
+            "region": row[4],
+            "interval_minutes": int(row[5]),
+            "enabled": bool(row[6]),
+            "notify_on_new_high": bool(row[7]),
+            "notify_on_budget_alert": bool(row[8]),
+            "cost_anomaly_pct": row[9],
+            "next_run_at": row[10],
+            "last_run_at": row[11],
+            "last_job_id": row[12],
+            "last_status": row[13],
+            "last_notified_at": row[14],
+            "last_high_finding_ids": high_ids,
+            "created_by": row[16],
+            "created_at": row[17],
+            "updated_at": row[18],
+        }
+
+    def create_schedule(
+        self,
+        name: str,
+        operation: str,
+        *,
+        account_id: str = "",
+        region: str = "us-east-1",
+        interval_minutes: int = 60,
+        enabled: bool = True,
+        notify_on_new_high: bool = True,
+        notify_on_budget_alert: bool = True,
+        cost_anomaly_pct: float | None = None,
+        run_immediately: bool = False,
+        created_by: str = "",
+        now: float | None = None,
+    ) -> dict:
+        import time as _time
+        clean_name = (name or "").strip() if isinstance(name, str) else ""
+        if not clean_name or len(clean_name) > 128:
+            raise ValueError("Schedule name must be 1-128 characters")
+        clean_op = (operation or "").strip()
+        if clean_op not in self.SCHEDULED_OPERATIONS:
+            raise ValueError(f"Scheduled operation must be read-only: {', '.join(self.SCHEDULED_OPERATIONS)}")
+        clean_region = self._validate_region(region)
+        clean_account = self._validate_account_id(account_id) if (account_id and account_id.strip()) else ""
+        if not isinstance(interval_minutes, int) or isinstance(interval_minutes, bool) or not 5 <= interval_minutes <= 10080:
+            raise ValueError("interval_minutes must be an integer between 5 and 10080 (7 days)")
+        anomaly = None
+        if cost_anomaly_pct is not None:
+            anomaly = float(cost_anomaly_pct)
+            if not 1.0 <= anomaly <= 1000.0:
+                raise ValueError("cost_anomaly_pct must be between 1 and 1000")
+        current = _time.time() if now is None else float(now)
+        next_run = current if run_immediately else current + interval_minutes * 60
+        schedule_id = "sched_" + uuid.uuid4().hex[:16]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if clean_account:
+                acct = connection.execute(
+                    "SELECT enabled FROM aws_accounts WHERE account_id = ?",
+                    (clean_account,),
+                ).fetchone()
+                if acct is not None and not acct[0]:
+                    raise ValueError(f"AWS account '{clean_account}' is disabled")
+            connection.execute(
+                "INSERT INTO scheduled_jobs "
+                "(schedule_id, name, operation, account_id, region, interval_minutes, enabled, "
+                "notify_on_new_high, notify_on_budget_alert, cost_anomaly_pct, next_run_at, "
+                "last_run_at, last_job_id, last_status, last_notified_at, last_high_finding_ids, "
+                "created_by, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '[]', ?, ?, ?)",
+                (
+                    schedule_id,
+                    clean_name,
+                    clean_op,
+                    clean_account,
+                    clean_region,
+                    interval_minutes,
+                    1 if enabled else 0,
+                    1 if notify_on_new_high else 0,
+                    1 if notify_on_budget_alert else 0,
+                    anomaly,
+                    next_run,
+                    (created_by or "").strip()[:128],
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            row = connection.execute(
+                "SELECT schedule_id, name, operation, account_id, region, interval_minutes, enabled, "
+                "notify_on_new_high, notify_on_budget_alert, cost_anomaly_pct, next_run_at, "
+                "last_run_at, last_job_id, last_status, last_notified_at, last_high_finding_ids, "
+                "created_by, created_at, updated_at FROM scheduled_jobs WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+            connection.commit()
+        return self._schedule_row_to_dict(row)
+
+    def get_schedule(self, schedule_id: str) -> dict | None:
+        clean = (schedule_id or "").strip() if isinstance(schedule_id, str) else ""
+        if not clean:
+            return None
+        self.initialize()
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT schedule_id, name, operation, account_id, region, interval_minutes, enabled, "
+                "notify_on_new_high, notify_on_budget_alert, cost_anomaly_pct, next_run_at, "
+                "last_run_at, last_job_id, last_status, last_notified_at, last_high_finding_ids, "
+                "created_by, created_at, updated_at FROM scheduled_jobs WHERE schedule_id = ?",
+                (clean,),
+            ).fetchone()
+        return self._schedule_row_to_dict(row) if row else None
+
+    def list_schedules(self) -> list[dict]:
+        self.initialize()
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT schedule_id, name, operation, account_id, region, interval_minutes, enabled, "
+                "notify_on_new_high, notify_on_budget_alert, cost_anomaly_pct, next_run_at, "
+                "last_run_at, last_job_id, last_status, last_notified_at, last_high_finding_ids, "
+                "created_by, created_at, updated_at FROM scheduled_jobs ORDER BY created_at DESC"
+            ).fetchall()
+        return [self._schedule_row_to_dict(r) for r in rows]
+
+    def update_schedule(
+        self,
+        schedule_id: str,
+        *,
+        name: str | None = None,
+        interval_minutes: int | None = None,
+        enabled: bool | None = None,
+        notify_on_new_high: bool | None = None,
+        notify_on_budget_alert: bool | None = None,
+        cost_anomaly_pct: float | None = None,
+        clear_cost_anomaly_pct: bool = False,
+        now: float | None = None,
+    ) -> dict:
+        import time as _time
+        clean_id = (schedule_id or "").strip()
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT schedule_id, name, operation, account_id, region, interval_minutes, enabled, "
+                "notify_on_new_high, notify_on_budget_alert, cost_anomaly_pct, next_run_at, "
+                "last_run_at, last_job_id, last_status, last_notified_at, last_high_finding_ids, "
+                "created_by, created_at, updated_at FROM scheduled_jobs WHERE schedule_id = ?",
+                (clean_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Schedule '{clean_id}' does not exist")
+            new_name = row[1]
+            if name is not None:
+                trimmed = name.strip()
+                if not trimmed or len(trimmed) > 128:
+                    raise ValueError("Schedule name must be 1-128 characters")
+                new_name = trimmed
+            new_interval = int(row[5])
+            new_next = float(row[10])
+            if interval_minutes is not None:
+                if not isinstance(interval_minutes, int) or isinstance(interval_minutes, bool) or not 5 <= interval_minutes <= 10080:
+                    raise ValueError("interval_minutes must be an integer between 5 and 10080 (7 days)")
+                new_interval = interval_minutes
+                current = _time.time() if now is None else float(now)
+                new_next = min(new_next, current + new_interval * 60)
+            new_enabled = bool(enabled) if enabled is not None else bool(row[6])
+            new_high = bool(notify_on_new_high) if notify_on_new_high is not None else bool(row[7])
+            new_budget = bool(notify_on_budget_alert) if notify_on_budget_alert is not None else bool(row[8])
+            new_anomaly = None if clear_cost_anomaly_pct else row[9]
+            if cost_anomaly_pct is not None and not clear_cost_anomaly_pct:
+                val = float(cost_anomaly_pct)
+                if not 1.0 <= val <= 1000.0:
+                    raise ValueError("cost_anomaly_pct must be between 1 and 1000")
+                new_anomaly = val
+            now_iso = datetime.now(timezone.utc).isoformat()
+            connection.execute(
+                "UPDATE scheduled_jobs SET name = ?, interval_minutes = ?, enabled = ?, "
+                "notify_on_new_high = ?, notify_on_budget_alert = ?, cost_anomaly_pct = ?, "
+                "next_run_at = ?, updated_at = ? WHERE schedule_id = ?",
+                (
+                    new_name,
+                    new_interval,
+                    1 if new_enabled else 0,
+                    1 if new_high else 0,
+                    1 if new_budget else 0,
+                    new_anomaly,
+                    new_next,
+                    now_iso,
+                    clean_id,
+                ),
+            )
+            updated = connection.execute(
+                "SELECT schedule_id, name, operation, account_id, region, interval_minutes, enabled, "
+                "notify_on_new_high, notify_on_budget_alert, cost_anomaly_pct, next_run_at, "
+                "last_run_at, last_job_id, last_status, last_notified_at, last_high_finding_ids, "
+                "created_by, created_at, updated_at FROM scheduled_jobs WHERE schedule_id = ?",
+                (clean_id,),
+            ).fetchone()
+            connection.commit()
+        return self._schedule_row_to_dict(updated)
+
+    def delete_schedule(self, schedule_id: str) -> bool:
+        clean = (schedule_id or "").strip()
+        if not clean:
+            return False
+        self.initialize()
+        with self._connection() as connection:
+            cursor = connection.execute("DELETE FROM scheduled_jobs WHERE schedule_id = ?", (clean,))
+            connection.commit()
+            return cursor.rowcount > 0
+
+    def claim_due_schedule(self, now: float | None = None) -> dict | None:
+        """Atomically lease-advance one due enabled schedule if no active job is running for it."""
+        import time as _time
+        current = _time.time() if now is None else float(now)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        self.initialize()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                "SELECT schedule_id, name, operation, account_id, region, interval_minutes, enabled, "
+                "notify_on_new_high, notify_on_budget_alert, cost_anomaly_pct, next_run_at, "
+                "last_run_at, last_job_id, last_status, last_notified_at, last_high_finding_ids, "
+                "created_by, created_at, updated_at "
+                "FROM scheduled_jobs WHERE enabled = 1 AND next_run_at <= ? ORDER BY next_run_at ASC",
+                (current,),
+            ).fetchall()
+            for row in rows:
+                schedule_id, last_job_id, interval_minutes = row[0], row[12], int(row[5])
+                if last_job_id:
+                    active = connection.execute(
+                        "SELECT status FROM jobs WHERE job_id = ?", (last_job_id,)
+                    ).fetchone()
+                    if active and active[0] in ("queued", "running"):
+                        continue
+                next_run = current + interval_minutes * 60
+                connection.execute(
+                    "UPDATE scheduled_jobs SET next_run_at = ?, last_run_at = ?, updated_at = ? "
+                    "WHERE schedule_id = ?",
+                    (next_run, current, now_iso, schedule_id),
+                )
+                updated = connection.execute(
+                    "SELECT schedule_id, name, operation, account_id, region, interval_minutes, enabled, "
+                    "notify_on_new_high, notify_on_budget_alert, cost_anomaly_pct, next_run_at, "
+                    "last_run_at, last_job_id, last_status, last_notified_at, last_high_finding_ids, "
+                    "created_by, created_at, updated_at FROM scheduled_jobs WHERE schedule_id = ?",
+                    (schedule_id,),
+                ).fetchone()
+                connection.commit()
+                return self._schedule_row_to_dict(updated)
+            connection.rollback()
+        return None
+
+    def update_schedule_run(
+        self,
+        schedule_id: str,
+        *,
+        last_job_id: str | None = None,
+        last_status: str | None = None,
+        last_notified_at: float | None = None,
+        last_high_finding_ids: list[str] | None = None,
+    ) -> None:
+        self.initialize()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT last_job_id, last_status, last_notified_at, last_high_finding_ids "
+                "FROM scheduled_jobs WHERE schedule_id = ?",
+                (schedule_id,),
+            ).fetchone()
+            if not row:
+                connection.rollback()
+                return
+            connection.execute(
+                "UPDATE scheduled_jobs SET last_job_id = ?, last_status = ?, last_notified_at = ?, "
+                "last_high_finding_ids = ?, updated_at = ? WHERE schedule_id = ?",
+                (
+                    last_job_id if last_job_id is not None else row[0],
+                    last_status if last_status is not None else row[1],
+                    last_notified_at if last_notified_at is not None else row[2],
+                    json.dumps(sorted(set(last_high_finding_ids))) if last_high_finding_ids is not None else row[3],
+                    now_iso,
+                    schedule_id,
+                ),
+            )
+            connection.commit()
+
+    def record_notification_delivery(
+        self,
+        event_type: str,
+        *,
+        status: str,
+        schedule_id: str = "",
+        job_id: str = "",
+        account_id: str = "",
+        region: str = "",
+        severity: str = "HIGH",
+        http_status: int | None = None,
+        summary: str = "",
+    ) -> dict:
+        self.initialize()
+        delivery_id = "ntf_" + uuid.uuid4().hex[:16]
+        recorded_at = datetime.now(timezone.utc).isoformat()
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT INTO notification_deliveries "
+                "(delivery_id, schedule_id, job_id, account_id, region, event_type, "
+                "severity, status, http_status, summary, recorded_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    delivery_id,
+                    (schedule_id or "")[:64],
+                    (job_id or "")[:64],
+                    (account_id or "")[:32],
+                    (region or "")[:64],
+                    (event_type or "alert")[:64],
+                    (severity or "HIGH")[:16],
+                    (status or "unknown")[:32],
+                    int(http_status) if http_status is not None else None,
+                    (summary or "")[:500],
+                    recorded_at,
+                ),
+            )
+            connection.commit()
+        return {
+            "delivery_id": delivery_id,
+            "schedule_id": (schedule_id or "")[:64],
+            "job_id": (job_id or "")[:64],
+            "account_id": (account_id or "")[:32],
+            "region": (region or "")[:64],
+            "event_type": (event_type or "alert")[:64],
+            "severity": (severity or "HIGH")[:16],
+            "status": (status or "unknown")[:32],
+            "http_status": int(http_status) if http_status is not None else None,
+            "summary": (summary or "")[:500],
+            "recorded_at": recorded_at,
+        }
+
+    def list_notification_deliveries(
+        self,
+        limit: int = 50,
+        *,
+        schedule_id: str = "",
+        account_id: str = "",
+    ) -> list[dict]:
+        bounded = max(1, min(int(limit), 200))
+        self.initialize()
+        clauses = []
+        params: list = []
+        if schedule_id:
+            clauses.append("schedule_id = ?")
+            params.append(schedule_id.strip())
+        if account_id:
+            clauses.append("account_id = ?")
+            params.append(account_id.strip())
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        params.append(bounded)
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT delivery_id, schedule_id, job_id, account_id, region, event_type, "
+                "severity, status, http_status, summary, recorded_at "
+                f"FROM notification_deliveries {where}ORDER BY rowid DESC LIMIT ?",
+                tuple(params),
+            ).fetchall()
+        return [
+            {
+                "delivery_id": r[0],
+                "schedule_id": r[1],
+                "job_id": r[2],
+                "account_id": r[3],
+                "region": r[4],
+                "event_type": r[5],
+                "severity": r[6],
+                "status": r[7],
+                "http_status": r[8],
+                "summary": r[9],
+                "recorded_at": r[10],
+            }
+            for r in rows
+        ]
 
 
 _default_store = None

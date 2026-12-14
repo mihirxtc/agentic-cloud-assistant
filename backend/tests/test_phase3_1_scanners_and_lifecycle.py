@@ -317,7 +317,7 @@ def test_schema_v5_upgrade_backs_up_and_creates_finding_states(tmp_path):
     backups = list((store.data_dir / "backups").glob("schema-v5-*.sqlite3"))
     assert len(backups) == 1
     with sqlite3.connect(store.path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 8
         assert conn.execute("SELECT COUNT(*) FROM finding_states").fetchone()[0] == 0
 
 

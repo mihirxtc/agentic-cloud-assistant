@@ -12,7 +12,7 @@ const regionParameters = {
   agent_run: 'region', agent_approve: 'aws_region', revoke_open_ingress_rule: 'region', rollback_execution: 'aws_region',
   propose_remediation_playbook: 'region', verify_remediation: 'aws_region',
 }
-let state = { identity: null, region: null, loading: false, error: null }
+let state = { identity: null, region: null, accountId: '', loading: false, error: null }
 let revision = 0
 let controller = null
 const listeners = new Set()
@@ -22,23 +22,33 @@ function publish(value) { state = value; listeners.forEach((listener) => listene
 export function clearAwsIdentity() {
   revision += 1
   controller?.abort()
-  publish({ identity: null, region: null, loading: false, error: null })
+  publish({ identity: null, region: null, accountId: '', loading: false, error: null })
 }
-export async function refreshAwsIdentity(region) {
+export async function refreshAwsIdentity(region, accountId = '') {
+  const cleanAccount = typeof accountId === 'string' ? accountId.trim() : ''
   const requestRevision = ++revision
   controller?.abort()
   controller = new AbortController()
-  publish({ region, identity: null, loading: true, error: null })
+  publish({ region, accountId: cleanAccount, identity: null, loading: true, error: null })
   try {
-    const response = await authFetch(`/auth/aws-identity?region=${encodeURIComponent(region)}`, { signal: controller.signal })
+    const params = new URLSearchParams({ region })
+    if (cleanAccount) params.set('account_id', cleanAccount)
+    const response = await authFetch(`/auth/aws-identity?${params.toString()}`, { signal: controller.signal })
     const result = await response.json()
     if (!response.ok) throw new Error(typeof result.detail === 'string' ? result.detail : 'Unable to verify AWS identity')
     if (result.aws_identity?.region !== region || !/^\d{12}$/.test(result.aws_identity?.account_id ?? '')) {
       throw new Error('Server returned an invalid AWS identity')
     }
-    if (revision === requestRevision) publish({ region, identity: result.aws_identity, loading: false, error: null })
+    if (cleanAccount && result.aws_identity.account_id !== cleanAccount) {
+      throw new Error('Verified AWS account did not match the requested target account')
+    }
+    if (revision === requestRevision) {
+      publish({ region, accountId: cleanAccount, identity: result.aws_identity, loading: false, error: null })
+    }
   } catch (error) {
-    if (revision === requestRevision) publish({ region, identity: null, loading: false, error: error.message })
+    if (revision === requestRevision) {
+      publish({ region, accountId: cleanAccount, identity: null, loading: false, error: error.message })
+    }
   }
 }
 export function withAwsIdentity(name, args) {

@@ -7,9 +7,10 @@ import uuid
 
 from services.jobs import Jobs, active_job, operations
 from services.action_identity import actor
-from services.aws_connection import verify_connection, _active_connection
+from services.aws_connection import _call_verify, verify_connection, _active_connection
 from services.diagnostics import worker_failure, worker_outcome
 from services.logging_config import configure_logging
+from services.scheduler import handle_scheduled_job_result, process_due_schedules
 
 
 def run_once(queue=None, owner=None):
@@ -21,6 +22,10 @@ def run_once(queue=None, owner=None):
         queue.maybe_prune_results()
     except Exception as error:
         worker_failure({'job_id': 'maintenance', 'operation': 'retention_prune'}, error, phase='maintenance')
+    try:
+        process_due_schedules(queue, verifier=verify_connection)
+    except Exception as error:
+        worker_failure({'job_id': 'maintenance', 'operation': 'scheduler_tick'}, error, phase='maintenance')
     job = queue.claim(owner)
     if not job:
         return False
@@ -50,7 +55,13 @@ def run_once(queue=None, owner=None):
     job_token = active_job.set(checkpoint)
     aws_token = None
     try:
-        connection = verify_connection(job['aws_identity']['region'])
+        access_mode = 'write' if job['operation'] == '_approved_action' else 'read'
+        connection = _call_verify(
+            verify_connection,
+            job['aws_identity']['region'],
+            job['aws_identity'].get('account_id', ''),
+            access_mode,
+        )
         connection.require_identity(job['aws_identity'])
         aws_token = _active_connection.set(connection)
         checkpoint('Starting ' + job['operation'].replace('_', ' '))
@@ -71,6 +82,11 @@ def run_once(queue=None, owner=None):
                 result['key_files'] = [{**key, 'download_path': f"/terraform/keys/{result['execution_id']}/{key['name']}"} for key in result['key_files']]
         worker_outcome(job, result)
         queue.finish(job['job_id'], owner, result=result)
+        if job.get('schedule_id'):
+            try:
+                handle_scheduled_job_result(queue.store, job, result)
+            except Exception as notify_error:
+                worker_failure(job, notify_error, phase='notify')
     except Exception as error:
         # Persist no SDK/model exception text: it can contain credentials or request data.
         worker_failure(job, error)
@@ -86,6 +102,11 @@ def run_once(queue=None, owner=None):
                 worker_failure(job, recovery_error, phase='record_outcome')
         else:
             queue.finish(job['job_id'], owner, error='Background operation failed. Inspect the job and create a new request when safe.')
+            if job.get('schedule_id'):
+                try:
+                    handle_scheduled_job_result(queue.store, job, error='failed')
+                except Exception as notify_error:
+                    worker_failure(job, notify_error, phase='notify')
     finally:
         if aws_token is not None:
             if job['operation'] == '_approved_action':
