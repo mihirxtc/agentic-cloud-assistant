@@ -36,9 +36,9 @@ def fake_terraform(*args, **kwargs):
 def verified(environment, monkeypatch):
     server, _, store, _ = environment
     value = connection()
-    clients = {name: Mock() for name in ('ec2', 's3', 's3control', 'iam', 'ce', 'rds', 'cloudtrail')}
+    clients = {name: Mock() for name in ('ec2', 's3', 's3control', 'iam', 'ce', 'rds', 'cloudtrail', 'kms', 'lambda', 'eks')}
     value.session.client.side_effect = lambda service, **kwargs: clients[service]
-    for name in ('ec2', 's3', 'iam', 'rds'):
+    for name in ('ec2', 's3', 'iam', 'rds', 'kms', 'lambda', 'eks'):
         clients[name].get_paginator.return_value.paginate.return_value = []
     clients['s3control'].get_public_access_block.return_value = {'PublicAccessBlockConfiguration': {}}
     clients['iam'].get_account_password_policy.return_value = {'PasswordPolicy': {
@@ -51,6 +51,9 @@ def verified(environment, monkeypatch):
         'IsMultiRegionTrail': True, 'LogFileValidationEnabled': True, 'HomeRegion': 'eu-west-1',
     }]}
     clients['cloudtrail'].get_trail_status.return_value = {'IsLogging': True}
+    clients['cloudtrail'].get_event_selectors.return_value = {'EventSelectors': [{
+        'IncludeManagementEvents': True, 'ReadWriteType': 'All',
+    }]}
     clients['ce'].get_cost_and_usage.return_value = {'ResultsByTime': []}
     clients['ec2'].describe_security_groups.return_value = {'SecurityGroups': [{
         'GroupId': 'sg-test', 'IpPermissions': [{'IpProtocol': 'tcp', 'FromPort': 22, 'ToPort': 22,

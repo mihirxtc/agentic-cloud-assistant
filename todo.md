@@ -168,3 +168,20 @@ Each phase below contains concrete **tasks** and a ready-to-paste **Prompt** tai
   > Inspect `backend/services/aws_connection.py`, `backend/services/aws_cache.py`, and `backend/services/job_worker.py`.
   > 1. Add an `aws_accounts` registry supporting cross-account `sts:AssumeRole` with `ExternalId`, separate read-only vs. write Role ARNs, and explicit `expected_account_id` verification per request.
   > 2. Add opt-in scheduled read-only scan/cost jobs in `job_worker.py` (with lease locking and configurable cron/interval) and webhook notifications (Slack/email) when new HIGH findings or budget/cost anomalies appear.
+
+---
+
+## Phase 5 — Extended Coverage, Compliance & Multi-Region Posture
+
+### 5.1 Extended AWS Scanners: KMS, Lambda, EKS, Aurora & CloudTrail Event Selectors *(Implemented on `phase-5-1-extended-aws-scanners`)*
+- **Status:** Completed — 11 AWS services (`ec2`, `s3`, `iam`, `security_groups`, `vpc`, `ebs`, `rds`, `cloudtrail`, `kms`, `lambda`, `eks`), 20 deterministic rules (`KMS_KEY_ROTATION_DISABLED`, `LAMBDA_PUBLIC_POLICY`, `LAMBDA_RUNTIME_DEPRECATED`, `EKS_PUBLIC_ENDPOINT_UNRESTRICTED`, `RDS_CLUSTER_SNAPSHOT_PUBLIC`, `CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE`), MCP tools (`scan_kms_keys`, `scan_lambda_functions`, `scan_eks_clusters`), RBAC + job-pruning registration, targeted `verify_remediation` support, and `InfrastructurePanel` tiles.
+- **Files:** `backend/services/aws_scanner.py`, `backend/services/security_analyzer.py`, `backend/services/scan_coverage.py`, `backend/services/health_score.py`, `backend/services/remediation_playbooks.py`, `backend/mcp_server.py`, `backend/services/rbac.py`, `backend/services/jobs.py`, `backend/docs_generator.py`, `frontend/src/utils/assessment.js`, `frontend/src/components/panels/InfrastructurePanel.jsx`
+
+### 5.2 Compliance Framework Mapping (CIS AWS / SOC2) & Additional Remediation Playbooks
+- **Goal:** Map all 20 deterministic rules to CIS AWS Foundations Benchmark / SOC2 controls, surface control compliance rollups in reports/UI, and add policy-validated playbooks (e.g., KMS rotation enablement / EBS default encryption / RDS private migration templates).
+
+### 5.3 Multi-Region & Multi-Account Posture Trends
+- **Goal:** Aggregate scan snapshots across multiple AWS regions and onboarded `aws_accounts`, persisting historical health score and finding count trends for time-series dashboard charts.
+
+### 5.4 CI/CD Release Automation, Playwright E2E & README/Diagram Refresh
+- **Goal:** Tag-triggered container image builds with SBOMs/digests, automated Playwright browser E2E job in CI, and updated `README.md` + `aca-diagrams/`.

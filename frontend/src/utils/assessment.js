@@ -12,6 +12,9 @@ export const INFRASTRUCTURE_SERVICES = [
   { key: 'EBS', field: 'ebs', label: 'EBS Volumes' },
   { key: 'RDS', field: 'rds', label: 'RDS Instances' },
   { key: 'Trail', field: 'cloudtrail', label: 'CloudTrail' },
+  { key: 'KMS', field: 'kms', label: 'KMS Keys' },
+  { key: 'Lambda', field: 'lambda', label: 'Lambda' },
+  { key: 'EKS', field: 'eks', label: 'EKS Clusters' },
 ]
 
 export function inventoryValue(service, countKey = 'count') {

@@ -116,13 +116,16 @@ git push origin v1.0.0
 ### Scope & Supported Resources
 - **Target deployment:** Single-operator bootstrap (`ACA_OPERATOR_USERNAME`) or multi-user local PBKDF2 RBAC (`viewer`/`operator`/`approver`/`admin`) + optional self-hosted OIDC/SSO (PKCE `S256` + asymmetric JWKS) + optional two-person approval (`ACA_REQUIRE_DISTINCT_APPROVER=true`); single pinned AWS account (`ACA_AWS_ACCOUNT_ID`) or cross-account `sts:AssumeRole` registry (`aws_accounts` with mandatory `ExternalId` and separate read/write role ARNs).
 - **Opt-in scheduled monitoring & alerts:** Recurring read-only `full_aws_scan` and `estimate_costs` schedules in `job_worker.py` (`ACA_SCHEDULER_ENABLED=true`) with lease-locked claiming and optional HMAC-signed webhook notifications (`generic` / `slack`) on new active `HIGH` findings, AWS Budget alerts, and completed-month cost anomalies.
-- **Read-only AWS scanners (8 services, 14 deterministic rules, stable finding IDs & lifecycle states):**
+- **Read-only AWS scanners (11 services, 20 deterministic rules, stable finding IDs & lifecycle states):**
   - EC2 instances, Security Groups & EBS volumes (`SSH_PORT_OPEN`, `RDP_PORT_OPEN`, `UNRESTRICTED_ALL_TRAFFIC` across port ranges, protocols, IPv4 `0.0.0.0/0`, IPv6 `::/0`; `EBS_VOLUME_UNENCRYPTED`)
   - S3 buckets (`S3_BUCKET_PUBLIC` inspecting bucket/account Public Access Block, ACL, and policy status; does not perform anonymous object reads)
   - IAM users & account baseline (`IAM_USER_NO_MFA`, `IAM_USER_INACTIVE` for 90+ day console inactivity, `IAM_ACCESS_KEY_STALE` for active keys >90 days unused/unrotated, `IAM_ROOT_NO_MFA`, `IAM_PASSWORD_POLICY_WEAK`)
   - VPCs (`DEFAULT_VPC_IN_USE`)
-  - RDS (`RDS_INSTANCE_PUBLIC`, `RDS_SNAPSHOT_PUBLIC` for manual DB snapshots; Aurora cluster snapshots are not assessed)
-  - CloudTrail (`CLOUDTRAIL_NOT_MULTI_REGION` inspecting active multi-region trails; event selectors and organization trails are not assessed)
+  - RDS & Aurora (`RDS_INSTANCE_PUBLIC`, `RDS_SNAPSHOT_PUBLIC` for manual DB snapshots, `RDS_CLUSTER_SNAPSHOT_PUBLIC` for manual Aurora DB cluster snapshots)
+  - CloudTrail (`CLOUDTRAIL_NOT_MULTI_REGION` inspecting active multi-region trails, `CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE` inspecting legacy and advanced management event selectors)
+  - KMS (`KMS_KEY_ROTATION_DISABLED` on enabled customer-managed symmetric `AWS_KMS` keys)
+  - Lambda (`LAMBDA_PUBLIC_POLICY` inspecting wildcard resource policies without tenant/network conditions, `LAMBDA_RUNTIME_DEPRECATED` for EOL managed runtimes)
+  - EKS (`EKS_PUBLIC_ENDPOINT_UNRESTRICTED` inspecting `endpointPublicAccess` + `0.0.0.0/0` or `::/0` `publicAccessCidrs`)
   - Cost Explorer & FinOps (`GetCostAndUsage` UTC month-to-date and completed-month comparison; optional `GetCostForecast` explicitly marked as AWS estimate + prediction interval; optional AWS Budgets via `budgets:ViewBudget`; `SERVICE`/`REGION`/`USAGE_TYPE`/cost-allocation `TAG` breakdowns; deterministic idle-resource signals correlated from EC2/EBS/SG scans with explicit caveats)
   - Durable content-addressed `finding_id`s (`fnd_<sha256[:16]>`) and SQLite `finding_states` supporting operator acknowledgement/suppression with reason and optional expiry.
 - **Guarded remediation, deterministic playbooks & Terraform runner:**
@@ -136,7 +139,7 @@ git push origin v1.0.0
   - Redacted before/after workflow evidence reports (`GET /reports/evidence`, MCP tool, CLI, and UI download).
 
 ### Explicit Gaps & Non-Goals (Deferred Post-v1)
-- Does not scan KMS, Lambda, EKS, Aurora cluster snapshots, or CloudTrail organization/event selectors.
+- Does not scan Lambda execution role IAM policies / function URLs, EKS node groups / Kubernetes RBAC / pod security, or AWS Organizations-level SCPs.
 - No automated/unattended infrastructure remediation without explicit human review and digest-bound approval (scheduled jobs are strictly read-only).
 - Upstream `chromadb 1.5.9` carries 5 OSV advisories (`PYSEC-2026-311`, `3813..3815`) with no published fix yet; mitigated by local embedded `PersistentClient` (no network server exposed) and authenticated `operator+` upload.
 

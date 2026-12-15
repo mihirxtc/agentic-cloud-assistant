@@ -4,6 +4,27 @@ import hashlib
 
 NINETY_DAYS_SECONDS = 90 * 24 * 60 * 60
 
+DEPRECATED_LAMBDA_RUNTIMES = frozenset({
+    "python2.7",
+    "python3.6",
+    "python3.7",
+    "python3.8",
+    "python3.9",
+    "nodejs10.x",
+    "nodejs12.x",
+    "nodejs14.x",
+    "nodejs16.x",
+    "nodejs18.x",
+    "dotnetcore2.1",
+    "dotnetcore3.1",
+    "dotnet6",
+    "java8",
+    "ruby2.5",
+    "ruby2.7",
+    "go1.x",
+    "provided",
+})
+
 
 def port_exposed(entry: dict, port: int) -> bool:
     if str(entry.get("protocol")) == "-1":
@@ -763,8 +784,271 @@ def check_cloudtrail_multi_region(cloudtrail_data: dict, account_id: str = "", r
         return []
 
 
+def check_rds_cluster_snapshots_public(rds_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH findings for manual Aurora DB cluster snapshots shared with 'all' AWS accounts."""
+    findings = []
+    try:
+        if rds_data.get("status") not in ("ok", "partial"):
+            return []
+        for snap in rds_data.get("cluster_snapshots", []):
+            if not isinstance(snap, dict) or snap.get("is_public") is not True:
+                continue
+            snap_id = snap.get("id", "unknown")
+            finding_id = stable_finding_id(
+                "RDS_CLUSTER_SNAPSHOT_PUBLIC", snap_id, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=snap_id,
+                    resource_type="RDS_CLUSTER_SNAPSHOT",
+                    rule="RDS_CLUSTER_SNAPSHOT_PUBLIC",
+                    severity="HIGH",
+                    title="Aurora DB cluster snapshot is shared publicly",
+                    description=(
+                        f"Manual Aurora DB cluster snapshot {snap_id} (cluster: {snap.get('db_cluster_id', 'unknown')}) "
+                        f"grants restore permissions to 'all' AWS accounts, exposing its data publicly."
+                    ),
+                    recommendation=(
+                        "Remove the 'all' value from the cluster snapshot's restore attribute immediately "
+                        "and review whether sensitive data was exposed."
+                    ),
+                    metadata={
+                        "snapshot_id": snap_id,
+                        "db_cluster_id": snap.get("db_cluster_id"),
+                        "engine": snap.get("engine"),
+                        "encrypted": snap.get("encrypted"),
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_cloudtrail_management_events(cloudtrail_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM finding when active multi-region trails do not capture all Read+Write management events."""
+    try:
+        if cloudtrail_data.get("status") not in ("ok", "partial"):
+            return []
+        if cloudtrail_data.get("has_active_multi_region_trail") is not True:
+            return []
+        if cloudtrail_data.get("has_active_management_event_trail") is not False:
+            return []
+        resource_id = f"account:{account_id}" if account_id else "cloudtrail"
+        finding_id = stable_finding_id(
+            "CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE", resource_id, account_id=account_id, region="global"
+        )
+        trails = cloudtrail_data.get("trails", [])
+        trail_count = len(trails) if isinstance(trails, list) else 0
+        return [
+            make_finding(
+                finding_id=finding_id,
+                resource_id=resource_id,
+                resource_type="CLOUDTRAIL_ACCOUNT",
+                rule="CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE",
+                severity="MEDIUM",
+                title="Active multi-region CloudTrail does not log all management events",
+                description=(
+                    f"Inspected {trail_count} CloudTrail trail(s). Although a multi-region trail is logging, "
+                    f"none of the active multi-region trails have event selectors capturing all Read and Write "
+                    f"management events."
+                ),
+                recommendation=(
+                    "Update the active multi-region CloudTrail trail's event selectors to log all Read and "
+                    "Write management events without narrowing filters."
+                ),
+                metadata={
+                    "observed_trail_count": trail_count,
+                    "has_active_multi_region_trail": True,
+                    "has_active_management_event_trail": False,
+                },
+            )
+        ]
+    except Exception:
+        return []
+
+
+def check_kms_key_rotation_disabled(kms_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM findings for enabled customer-managed symmetric KMS keys without automatic rotation."""
+    findings = []
+    try:
+        if kms_data.get("status") not in ("ok", "partial"):
+            return []
+        for key in kms_data.get("keys", []):
+            if not isinstance(key, dict):
+                continue
+            if key.get("rotation_applicable") is not True or key.get("key_rotation_enabled") is not False:
+                continue
+            key_id = key.get("id", "unknown")
+            finding_id = stable_finding_id(
+                "KMS_KEY_ROTATION_DISABLED", key_id, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=key_id,
+                    resource_type="KMS_KEY",
+                    rule="KMS_KEY_ROTATION_DISABLED",
+                    severity="MEDIUM",
+                    title="Customer-managed KMS key does not have automatic rotation enabled",
+                    description=(
+                        f"Enabled customer-managed symmetric KMS key {key_id} does not have automatic "
+                        f"key rotation enabled, increasing cryptographic exposure over time."
+                    ),
+                    recommendation=(
+                        "Enable automatic annual key rotation on this customer-managed KMS key "
+                        "(kms:EnableKeyRotation)."
+                    ),
+                    metadata={
+                        "key_id": key_id,
+                        "key_arn": key.get("arn"),
+                        "key_spec": key.get("key_spec"),
+                        "key_state": key.get("key_state"),
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_lambda_public_policy(lambda_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH findings for Lambda functions with unrestricted wildcard resource policies."""
+    findings = []
+    try:
+        if lambda_data.get("status") not in ("ok", "partial"):
+            return []
+        for fn in lambda_data.get("functions", []):
+            if not isinstance(fn, dict) or fn.get("has_public_policy") is not True:
+                continue
+            fn_name = fn.get("name") or fn.get("id") or "unknown"
+            finding_id = stable_finding_id(
+                "LAMBDA_PUBLIC_POLICY", fn_name, account_id=account_id, region=region
+            )
+            public_stmts = fn.get("public_statements") if isinstance(fn.get("public_statements"), list) else []
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=fn_name,
+                    resource_type="LAMBDA_FUNCTION",
+                    rule="LAMBDA_PUBLIC_POLICY",
+                    severity="HIGH",
+                    title="Lambda function resource policy permits public invocation",
+                    description=(
+                        f"Lambda function {fn_name} has a resource-based policy allowing Principal '*' "
+                        f"without an account, organization, ARN, VPC, or IP restriction condition."
+                    ),
+                    recommendation=(
+                        "Remove wildcard public statements from the Lambda function policy or scope them "
+                        "with aws:SourceAccount, aws:SourceArn, or aws:PrincipalOrgID conditions."
+                    ),
+                    metadata={
+                        "function_name": fn_name,
+                        "function_arn": fn.get("arn"),
+                        "runtime": fn.get("runtime"),
+                        "public_statement_count": len(public_stmts),
+                        "public_sids": [s.get("sid", "") for s in public_stmts if isinstance(s, dict)],
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_lambda_runtime_deprecated(lambda_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM findings for Lambda functions running deprecated/EOL managed runtimes."""
+    findings = []
+    try:
+        if lambda_data.get("status") not in ("ok", "partial"):
+            return []
+        for fn in lambda_data.get("functions", []):
+            if not isinstance(fn, dict) or fn.get("package_type") == "Image":
+                continue
+            runtime = fn.get("runtime")
+            if not isinstance(runtime, str) or runtime.strip().lower() not in DEPRECATED_LAMBDA_RUNTIMES:
+                continue
+            fn_name = fn.get("name") or fn.get("id") or "unknown"
+            finding_id = stable_finding_id(
+                "LAMBDA_RUNTIME_DEPRECATED", fn_name, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=fn_name,
+                    resource_type="LAMBDA_FUNCTION",
+                    rule="LAMBDA_RUNTIME_DEPRECATED",
+                    severity="MEDIUM",
+                    title="Lambda function uses a deprecated runtime",
+                    description=(
+                        f"Lambda function {fn_name} is configured with deprecated runtime '{runtime}', "
+                        f"which no longer receives AWS security patches or runtime updates."
+                    ),
+                    recommendation=(
+                        "Upgrade the Lambda function to a currently supported managed runtime (for example, "
+                        "python3.12+, nodejs22.x, or java21) and re-test before deploying."
+                    ),
+                    metadata={
+                        "function_name": fn_name,
+                        "function_arn": fn.get("arn"),
+                        "runtime": runtime,
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_eks_public_endpoint_unrestricted(eks_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH findings for EKS clusters exposing the Kubernetes API to 0.0.0.0/0 or ::/0."""
+    findings = []
+    try:
+        if eks_data.get("status") not in ("ok", "partial"):
+            return []
+        for cluster in eks_data.get("clusters", []):
+            if not isinstance(cluster, dict) or cluster.get("public_endpoint_unrestricted") is not True:
+                continue
+            name = cluster.get("name") or cluster.get("id") or "unknown"
+            finding_id = stable_finding_id(
+                "EKS_PUBLIC_ENDPOINT_UNRESTRICTED", name, account_id=account_id, region=region
+            )
+            cidrs = cluster.get("public_access_cidrs") if isinstance(cluster.get("public_access_cidrs"), list) else []
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=name,
+                    resource_type="EKS_CLUSTER",
+                    rule="EKS_PUBLIC_ENDPOINT_UNRESTRICTED",
+                    severity="HIGH",
+                    title="EKS cluster Kubernetes API endpoint is publicly open to the internet",
+                    description=(
+                        f"EKS cluster {name} (v{cluster.get('version') or '?'}) has endpointPublicAccess enabled "
+                        f"with unrestricted public CIDR(s) ({', '.join(cidrs) or '0.0.0.0/0'}), exposing the "
+                        f"Kubernetes control plane API to the entire internet."
+                    ),
+                    recommendation=(
+                        "Disable endpointPublicAccess (using private endpoint access) or restrict "
+                        "publicAccessCidrs to specific trusted corporate/admin CIDR ranges."
+                    ),
+                    metadata={
+                        "cluster_name": name,
+                        "cluster_arn": cluster.get("arn"),
+                        "version": cluster.get("version"),
+                        "endpoint_public_access": cluster.get("endpoint_public_access"),
+                        "endpoint_private_access": cluster.get("endpoint_private_access"),
+                        "public_access_cidrs": cidrs,
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
 def run_security_analysis(scan_data: dict) -> list:
-    """Run all 14 deterministic security rules and return findings sorted HIGH → MEDIUM → LOW."""
+    """Run all 20 deterministic security rules and return findings sorted HIGH → MEDIUM → LOW."""
     identity = scan_data.get("aws_identity") if isinstance(scan_data.get("aws_identity"), dict) else {}
     account_id = str(identity.get("account_id") or "")
     region = str(identity.get("region") or "")
@@ -776,6 +1060,9 @@ def run_security_analysis(scan_data: dict) -> list:
     ebs_data = scan_data.get("ebs", {})
     rds_data = scan_data.get("rds", {})
     cloudtrail_data = scan_data.get("cloudtrail", {})
+    kms_data = scan_data.get("kms", {})
+    lambda_data = scan_data.get("lambda", {})
+    eks_data = scan_data.get("eks", {})
 
     all_findings = []
 
@@ -792,7 +1079,13 @@ def run_security_analysis(scan_data: dict) -> list:
     all_findings.extend(check_ebs_volumes_unencrypted(ebs_data, account_id=account_id, region=region))
     all_findings.extend(check_rds_instances_public(rds_data, account_id=account_id, region=region))
     all_findings.extend(check_rds_snapshots_public(rds_data, account_id=account_id, region=region))
+    all_findings.extend(check_rds_cluster_snapshots_public(rds_data, account_id=account_id, region=region))
     all_findings.extend(check_cloudtrail_multi_region(cloudtrail_data, account_id=account_id, region=region))
+    all_findings.extend(check_cloudtrail_management_events(cloudtrail_data, account_id=account_id, region=region))
+    all_findings.extend(check_kms_key_rotation_disabled(kms_data, account_id=account_id, region=region))
+    all_findings.extend(check_lambda_public_policy(lambda_data, account_id=account_id, region=region))
+    all_findings.extend(check_lambda_runtime_deprecated(lambda_data, account_id=account_id, region=region))
+    all_findings.extend(check_eks_public_endpoint_unrestricted(eks_data, account_id=account_id, region=region))
 
     return sorted(
         all_findings,

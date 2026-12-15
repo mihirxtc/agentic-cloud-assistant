@@ -125,6 +125,7 @@ def test_scan_rds_instances_snapshots_and_partial_denial(mock_clients):
             {"DBSnapshotIdentifier": "snap-pub", "DBInstanceIdentifier": "db-pub", "Engine": "postgres", "Encrypted": False},
             {"DBSnapshotIdentifier": "snap-denied", "DBInstanceIdentifier": "db-pub", "Engine": "postgres", "Encrypted": True},
         ]}],
+        "describe_db_cluster_snapshots": [{"DBClusterSnapshots": []}],
     })
 
     def snap_attrs(DBSnapshotIdentifier):
@@ -147,6 +148,7 @@ def test_scan_rds_instances_snapshots_and_partial_denial(mock_clients):
     _paginate(rds, {
         "describe_db_instances": [{"DBInstances": [{"DBInstanceIdentifier": "db-1", "PubliclyAccessible": False}]}],
         "describe_db_snapshots": fail,
+        "describe_db_cluster_snapshots": [{"DBClusterSnapshots": []}],
     })
     res2 = scanner.scan_rds("eu-west-1")
     assert res2["coverage"] == "partial"
@@ -161,6 +163,7 @@ def test_scan_cloudtrail_multi_region_and_unknown_status(mock_clients):
          "IsMultiRegionTrail": False, "LogFileValidationEnabled": True, "HomeRegion": "eu-west-1"},
     ]}
     ct.get_trail_status.return_value = {"IsLogging": True}
+    ct.get_event_selectors.return_value = {"EventSelectors": [{"IncludeManagementEvents": True, "ReadWriteType": "All"}]}
     res = scanner.scan_cloudtrail("eu-west-1")
     assert res["coverage"] == "complete"
     assert res["has_active_multi_region_trail"] is False

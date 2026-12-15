@@ -83,6 +83,10 @@ def env(environment, monkeypatch, operator_pw_hash):
                 "describe_volumes": {"Volumes": []},
                 "describe_db_instances": {"DBInstances": []},
                 "describe_db_snapshots": {"DBSnapshots": []},
+                "describe_db_cluster_snapshots": {"DBClusterSnapshots": []},
+                "list_keys": {"Keys": []},
+                "list_functions": {"Functions": []},
+                "list_clusters": {"clusters": []},
                 "list_mfa_devices": {"MFADevices": [{"SerialNumber": "arn:aws:iam::111111111111:mfa/finance-admin"}]},
                 "list_attached_user_policies": {"AttachedPolicies": []},
                 "list_user_policies": {"PolicyNames": []},
@@ -122,6 +126,9 @@ def env(environment, monkeypatch, operator_pw_hash):
         "HomeRegion": REGION,
     }]}
     sdk.get_trail_status.return_value = {"IsLogging": True}
+    sdk.get_event_selectors.return_value = {"EventSelectors": [{
+        "IncludeManagementEvents": True, "ReadWriteType": "All",
+    }]}
     sdk.describe_security_groups.side_effect = lambda **_: {"SecurityGroups": [deepcopy(group)]}
 
     def revoke(GroupId, IpPermissions):

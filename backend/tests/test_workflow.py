@@ -59,6 +59,10 @@ def workflow(environment, monkeypatch, workflow_password):
                 'describe_volumes': {'Volumes': []},
                 'describe_db_instances': {'DBInstances': []},
                 'describe_db_snapshots': {'DBSnapshots': []},
+                'describe_db_cluster_snapshots': {'DBClusterSnapshots': []},
+                'list_keys': {'Keys': []},
+                'list_functions': {'Functions': []},
+                'list_clusters': {'clusters': []},
             }
             return iter([values[operation]])
         return SimpleNamespace(paginate=pages)
@@ -75,6 +79,9 @@ def workflow(environment, monkeypatch, workflow_password):
         'IsMultiRegionTrail': True, 'LogFileValidationEnabled': True, 'HomeRegion': REGION,
     }]}
     sdk.get_trail_status.return_value = {'IsLogging': True}
+    sdk.get_event_selectors.return_value = {'EventSelectors': [{
+        'IncludeManagementEvents': True, 'ReadWriteType': 'All',
+    }]}
     sdk.describe_security_groups.side_effect = lambda **_: {'SecurityGroups': [deepcopy(group)]}
 
     def revoke(GroupId, IpPermissions):

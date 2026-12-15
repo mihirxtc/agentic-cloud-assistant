@@ -327,8 +327,11 @@ def test_scheduled_scan_opt_in_deduplication_and_signed_webhook_notifications(en
         },
         "vpc": {"status": "ok", "vpcs": []},
         "ebs": {"status": "ok", "volumes": []},
-        "rds": {"status": "ok", "instances": [], "snapshots": []},
+        "rds": {"status": "ok", "instances": [], "snapshots": [], "cluster_snapshots": []},
         "cloudtrail": {"status": "ok", "trails": [{"name": "t", "is_multi_region": True, "is_logging": True}]},
+        "kms": {"status": "ok", "keys": []},
+        "lambda": {"status": "ok", "functions": []},
+        "eks": {"status": "ok", "clusters": []},
     }
 
     job_record = queue.get(enqueued[0]["job_id"])

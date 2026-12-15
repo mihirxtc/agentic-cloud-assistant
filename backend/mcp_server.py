@@ -38,7 +38,10 @@ from services.aws_scanner import (
     scan_cloudtrail,
     scan_ebs,
     scan_ec2,
+    scan_eks,
     scan_iam,
+    scan_kms,
+    scan_lambda,
     scan_rds,
     scan_s3,
     scan_security_groups,
@@ -106,7 +109,19 @@ from services.remediation_playbooks import (
     verify_remediation as run_verify_remediation,
 )
 
-_SCAN_SERVICES = ("ec2", "s3", "iam", "security_groups", "vpc", "ebs", "rds", "cloudtrail")
+_SCAN_SERVICES = (
+    "ec2",
+    "s3",
+    "iam",
+    "security_groups",
+    "vpc",
+    "ebs",
+    "rds",
+    "cloudtrail",
+    "kms",
+    "lambda",
+    "eks",
+)
 
 
 def _collect_scan(region=""):
@@ -122,6 +137,9 @@ def _collect_scan(region=""):
         ("ebs", lambda: scan_ebs(region=connection.region)),
         ("rds", lambda: scan_rds(region=connection.region)),
         ("cloudtrail", lambda: scan_cloudtrail(region=connection.region)),
+        ("kms", lambda: scan_kms(region=connection.region)),
+        ("lambda", lambda: scan_lambda(region=connection.region)),
+        ("eks", lambda: scan_eks(region=connection.region)),
     ):
         progress('Scanning ' + name.replace('_', ' '))
         services[name] = scan()
@@ -157,7 +175,7 @@ def health_check() -> dict:
 @aws_operation('region')
 @durable
 def full_aws_scan(region: str = "", expected_account_id: str = "") -> dict:
-    """Run all eight AWS service scans and return combined infrastructure data."""
+    """Run all eleven AWS service scans and return combined infrastructure data."""
     return _collect_scan(region)
 
 
@@ -228,8 +246,32 @@ def scan_rds_resources(region: str = "", expected_account_id: str = "") -> dict:
 @aws_operation('region')
 @durable
 def scan_cloudtrail_trails(region: str = "", expected_account_id: str = "") -> dict:
-    """Scan CloudTrail trails and check multi-region logging status."""
+    """Scan CloudTrail trails, multi-region logging status, and management event selectors."""
     return scan_cloudtrail(region=region)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def scan_kms_keys(region: str = "", expected_account_id: str = "") -> dict:
+    """Scan KMS keys and automatic rotation status for enabled customer-managed symmetric keys."""
+    return scan_kms(region=region)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def scan_lambda_functions(region: str = "", expected_account_id: str = "") -> dict:
+    """Scan Lambda functions for public resource policies and deprecated runtimes."""
+    return scan_lambda(region=region)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def scan_eks_clusters(region: str = "", expected_account_id: str = "") -> dict:
+    """Scan EKS clusters for unrestricted public Kubernetes API endpoints."""
+    return scan_eks(region=region)
 
 
 @mcp.tool()
@@ -246,7 +288,7 @@ def scan_sg_usage_tool(
 
 @mcp.tool()
 def analyse_security_findings(scan_data: dict) -> dict:
-    """Run 14 built-in security rules against raw AWS scan data."""
+    """Run 20 built-in security rules against raw AWS scan data."""
     return assessment(scan_data, finding_states=get_execution_store().active_finding_states_map())
 
 
