@@ -1,8 +1,9 @@
 # Clean-Host Release Rehearsal & Release Notes (`P1.4`)
 
 This document defines the final `P1.4` clean-host release gate and the v1.0.0
-release-notes template for **Agentic Cloud Assistant** (single-operator,
-single-AWS-account deployment).
+release-notes template for **Agentic Cloud Assistant** (supporting single-operator
+or multi-user RBAC + optional OIDC/SSO, and single-account or cross-account
+`sts:AssumeRole` deployments).
 
 > **Pass condition:** A second operator on a clean machine completes every
 > rehearsal step below using only published instructions and tagged release
@@ -22,7 +23,7 @@ single-AWS-account deployment).
 | PDF ingestion | `pypdf==7.3.0` |
 | Terraform job container | Terraform `1.17.1`, `hashicorp/aws=5.100.0`, `hashicorp/random=3.7.2`, `hashicorp/tls=4.1.0` (`backend/runner/Dockerfile.job`) |
 | HTTPS reverse proxy overlay | `caddy:2.10.2-alpine` (`docker-compose.https.example.yml`) |
-| Frontend build | React + Vite 8 (`64.85 kB` main bundle, lazy-loaded panels, 0 warnings) |
+| Frontend build | React + Vite 8 (`72.84 kB` main bundle, lazy-loaded panels & admin modal, 0 warnings) |
 
 ---
 
@@ -113,7 +114,8 @@ git push origin v1.0.0
 ## 3. Release Notes Template (v1.0.0)
 
 ### Scope & Supported Resources
-- **Target deployment:** Single operator, single pinned AWS account (`ACA_AWS_ACCOUNT_ID`).
+- **Target deployment:** Single-operator bootstrap (`ACA_OPERATOR_USERNAME`) or multi-user local PBKDF2 RBAC (`viewer`/`operator`/`approver`/`admin`) + optional self-hosted OIDC/SSO (PKCE `S256` + asymmetric JWKS) + optional two-person approval (`ACA_REQUIRE_DISTINCT_APPROVER=true`); single pinned AWS account (`ACA_AWS_ACCOUNT_ID`) or cross-account `sts:AssumeRole` registry (`aws_accounts` with mandatory `ExternalId` and separate read/write role ARNs).
+- **Opt-in scheduled monitoring & alerts:** Recurring read-only `full_aws_scan` and `estimate_costs` schedules in `job_worker.py` (`ACA_SCHEDULER_ENABLED=true`) with lease-locked claiming and optional HMAC-signed webhook notifications (`generic` / `slack`) on new active `HIGH` findings, AWS Budget alerts, and completed-month cost anomalies.
 - **Read-only AWS scanners (8 services, 14 deterministic rules, stable finding IDs & lifecycle states):**
   - EC2 instances, Security Groups & EBS volumes (`SSH_PORT_OPEN`, `RDP_PORT_OPEN`, `UNRESTRICTED_ALL_TRAFFIC` across port ranges, protocols, IPv4 `0.0.0.0/0`, IPv6 `::/0`; `EBS_VOLUME_UNENCRYPTED`)
   - S3 buckets (`S3_BUCKET_PUBLIC` inspecting bucket/account Public Access Block, ACL, and policy status; does not perform anonymous object reads)
@@ -134,15 +136,13 @@ git push origin v1.0.0
   - Redacted before/after workflow evidence reports (`GET /reports/evidence`, MCP tool, CLI, and UI download).
 
 ### Explicit Gaps & Non-Goals (Deferred Post-v1)
-- Single-operator authentication only (multi-user RBAC / OIDC SSO is out of scope for v1).
-- Single pinned AWS account per deployment (cross-account `sts:AssumeRole` onboarding is deferred).
 - Does not scan KMS, Lambda, EKS, Aurora cluster snapshots, or CloudTrail organization/event selectors.
-- No scheduled unattended background scans or automated remediation without human approval.
-- Upstream `chromadb 1.5.9` carries 5 OSV advisories (`PYSEC-2026-311`, `3813..3815`) with no published fix yet; mitigated by local embedded `PersistentClient` (no network server exposed) and authenticated single-operator upload.
+- No automated/unattended infrastructure remediation without explicit human review and digest-bound approval (scheduled jobs are strictly read-only).
+- Upstream `chromadb 1.5.9` carries 5 OSV advisories (`PYSEC-2026-311`, `3813..3815`) with no published fix yet; mitigated by local embedded `PersistentClient` (no network server exposed) and authenticated `operator+` upload.
 
 ### Persistent Data & Backup Requirements
 - Back up all **five** Docker volumes together while writers are stopped:
-  `app_data` (SQLite schema v6 + locks + finding lifecycle states), `chroma_data`, `terraform_workdirs`,
+  `app_data` (SQLite schema v8 + users + audit events + locks + finding lifecycle states + cross-account registry + schedules), `chroma_data`, `terraform_workdirs`,
   `runner_control` (one-shot execution ledger), and `runner_credentials`.
 - Read-only job results are automatically pruned per `ACA_JOB_RETENTION_DAYS`
   (default `7`) and `ACA_MAX_STORED_JOBS` (default `200`); active jobs, locks,
