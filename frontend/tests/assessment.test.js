@@ -25,7 +25,7 @@ test('inventory distinguishes unknown from a verified empty service', () => {
   assert.equal(inventoryValue({ status: 'ok', user_count: 3 }, 'user_count'), 3)
 })
 
-test('infrastructureInventory covers all 8 Phase 3.1 services and preserves unknown on denied/missing services', () => {
+test('infrastructureInventory covers all 11 AWS services and preserves unknown on denied/missing services', () => {
   const tiles = infrastructureInventory({
     ec2: { status: 'ok', coverage: 'complete', count: 2 },
     s3: { status: 'ok', coverage: 'complete', count: 1 },
@@ -35,11 +35,14 @@ test('infrastructureInventory covers all 8 Phase 3.1 services and preserves unkn
     ebs: { status: 'ok', coverage: 'complete', count: 5 },
     rds: { status: 'error', coverage: 'failed', count: 0 },
     cloudtrail: { status: 'ok', coverage: 'complete', count: 0 },
+    kms: { status: 'ok', coverage: 'complete', count: 2 },
+    lambda: { status: 'ok', coverage: 'complete', count: 6 },
+    eks: { status: 'error', coverage: 'failed', count: 0 },
   })
-  assert.equal(tiles.length, 8)
+  assert.equal(tiles.length, 11)
   assert.deepEqual(
     Object.fromEntries(tiles.map((t) => [t.key, t.value])),
-    { EC2: 2, S3: 1, IAM: 4, SG: 3, VPC: 1, EBS: 5, RDS: null, Trail: 0 },
+    { EC2: 2, S3: 1, IAM: 4, SG: 3, VPC: 1, EBS: 5, RDS: null, Trail: 0, KMS: 2, Lambda: 6, EKS: null },
   )
   assert.deepEqual(infrastructureInventory(null), [])
 })

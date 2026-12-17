@@ -20,14 +20,20 @@ from runner.policy import policy_config, validate_source
 from services import aws_scanner as scanner
 from services.aws_connection import get_connection, require_record_connection
 from services.security_analyzer import (
+    check_cloudtrail_management_events,
     check_cloudtrail_multi_region,
     check_default_vpc,
     check_ebs_volumes_unencrypted,
+    check_eks_public_endpoint_unrestricted,
     check_iam_access_keys_stale,
     check_iam_password_policy,
     check_iam_root_no_mfa,
     check_iam_user_no_mfa,
+    check_kms_key_rotation_disabled,
+    check_lambda_public_policy,
+    check_lambda_runtime_deprecated,
     check_rdp_port_open,
+    check_rds_cluster_snapshots_public,
     check_rds_instances_public,
     check_rds_snapshots_public,
     check_s3_bucket_public,
@@ -880,6 +886,164 @@ def _verify_target_rule(
         if remaining:
             return ("still_vulnerable", remaining, [], f"Default VPC {resource_id} is still present; migrate workloads and retire the default VPC when ready.")
         return ("verified_fixed", [], [], f"Verified fixed: default VPC finding for {resource_id} is cleared.")
+
+    if rule == "RDS_CLUSTER_SNAPSHOT_PUBLIC":
+        client = connection.client("rds", region_name=region)
+        try:
+            attrs = client.describe_db_cluster_snapshot_attributes(DBClusterSnapshotIdentifier=resource_id)
+            result_obj = attrs.get("DBClusterSnapshotAttributesResult")
+            attr_list = result_obj.get("DBClusterSnapshotAttributes") if isinstance(result_obj, dict) else None
+            if not isinstance(attr_list, list):
+                raise ValueError("Invalid cluster snapshot attributes")
+            restore_values = [
+                val
+                for attr in attr_list
+                if isinstance(attr, dict) and attr.get("AttributeName") == "restore"
+                for val in (attr.get("AttributeValues") or [])
+            ]
+            is_public = "all" in restore_values
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "describe_db_cluster_snapshot_attributes", **scanner._error(error)}],
+                f"Aurora cluster snapshot attribute inspection failed for {resource_id}.",
+            )
+        rds_data = {"status": "ok", "cluster_snapshots": [{"id": resource_id, "is_public": is_public}]}
+        remaining = check_rds_cluster_snapshots_public(rds_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"Aurora cluster snapshot {resource_id} is still shared publicly.")
+        return ("verified_fixed", [], [], f"Verified fixed: Aurora cluster snapshot {resource_id} is no longer shared publicly.")
+
+    if rule == "CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE":
+        ct_data = scanner.scan_cloudtrail(region=region)
+        remaining = check_cloudtrail_management_events(ct_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, ct_data.get("errors", []), "Active multi-region CloudTrail still does not log all management events.")
+        if ct_data.get("has_active_management_event_trail") is not True:
+            return ("verification_incomplete", [], ct_data.get("errors", []), "CloudTrail management event selector coverage could not be confirmed.")
+        return ("verified_fixed", [], [], "Verified fixed: an active multi-region CloudTrail trail logs all management events.")
+
+    if rule == "KMS_KEY_ROTATION_DISABLED":
+        client = connection.client("kms", region_name=region)
+        try:
+            desc = client.describe_key(KeyId=resource_id)
+            meta = desc.get("KeyMetadata") if isinstance(desc, dict) else None
+            if not isinstance(meta, dict):
+                raise ValueError("Invalid KMS describe_key response")
+            applicable = (
+                meta.get("KeyManager") == "CUSTOMER"
+                and meta.get("KeyState") == "Enabled"
+                and (meta.get("KeySpec") or meta.get("CustomerMasterKeySpec") or "SYMMETRIC_DEFAULT") == "SYMMETRIC_DEFAULT"
+                and (meta.get("Origin") or "AWS_KMS") == "AWS_KMS"
+            )
+            if not applicable:
+                return ("verified_fixed", [], [], f"Verified fixed: KMS key {resource_id} no longer requires automatic rotation.")
+            rot = client.get_key_rotation_status(KeyId=resource_id)
+            rot_enabled = rot.get("KeyRotationEnabled") if isinstance(rot, dict) else None
+            if not isinstance(rot_enabled, bool):
+                raise ValueError("Invalid KMS get_key_rotation_status response")
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "get_key_rotation_status", **scanner._error(error)}],
+                f"KMS key rotation inspection failed for {resource_id}.",
+            )
+        kms_data = {"status": "ok", "keys": [{"id": resource_id, "rotation_applicable": True, "key_rotation_enabled": rot_enabled}]}
+        remaining = check_kms_key_rotation_disabled(kms_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"KMS key {resource_id} still has automatic rotation disabled.")
+        return ("verified_fixed", [], [], f"Verified fixed: KMS key {resource_id} has automatic rotation enabled.")
+
+    if rule == "LAMBDA_PUBLIC_POLICY":
+        client = connection.client("lambda", region_name=region)
+        try:
+            resp = client.get_policy(FunctionName=resource_id)
+            public_stmts = scanner._lambda_policy_public_statements(resp.get("Policy") if isinstance(resp, dict) else None)
+            has_public = bool(public_stmts)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                has_public = False
+                public_stmts = []
+            else:
+                return (
+                    "verification_incomplete",
+                    [],
+                    [{"operation": "get_policy", **scanner._error(error)}],
+                    f"Lambda policy inspection failed for {resource_id}.",
+                )
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "get_policy", **scanner._error(error)}],
+                f"Lambda policy inspection failed for {resource_id}.",
+            )
+        lambda_data = {"status": "ok", "functions": [{"name": resource_id, "has_public_policy": has_public, "public_statements": public_stmts}]}
+        remaining = check_lambda_public_policy(lambda_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"Lambda function {resource_id} still has a public resource policy.")
+        return ("verified_fixed", [], [], f"Verified fixed: Lambda function {resource_id} no longer allows unrestricted public invocation.")
+
+    if rule == "LAMBDA_RUNTIME_DEPRECATED":
+        client = connection.client("lambda", region_name=region)
+        try:
+            cfg = client.get_function_configuration(FunctionName=resource_id)
+            if not isinstance(cfg, dict):
+                raise ValueError("Invalid Lambda get_function_configuration response")
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "get_function_configuration", **scanner._error(error)}],
+                f"Lambda configuration inspection failed for {resource_id}.",
+            )
+        lambda_data = {"status": "ok", "functions": [{
+            "name": resource_id,
+            "package_type": cfg.get("PackageType") or "Zip",
+            "runtime": cfg.get("Runtime") or "",
+        }]}
+        remaining = check_lambda_runtime_deprecated(lambda_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"Lambda function {resource_id} still uses deprecated runtime '{cfg.get('Runtime', '')}'.")
+        return ("verified_fixed", [], [], f"Verified fixed: Lambda function {resource_id} uses a supported runtime.")
+
+    if rule == "EKS_PUBLIC_ENDPOINT_UNRESTRICTED":
+        client = connection.client("eks", region_name=region)
+        try:
+            resp = client.describe_cluster(name=resource_id)
+            cluster = resp.get("cluster") if isinstance(resp, dict) else None
+            vpc_cfg = cluster.get("resourcesVpcConfig") if isinstance(cluster, dict) else None
+            if not isinstance(vpc_cfg, dict):
+                raise ValueError("Invalid EKS describe_cluster response")
+            endpoint_public = vpc_cfg.get("endpointPublicAccess")
+            raw_cidrs = vpc_cfg.get("publicAccessCidrs")
+            if endpoint_public is False:
+                unrestricted = False
+                cidrs = []
+            elif endpoint_public is True and isinstance(raw_cidrs, list) and all(isinstance(c, str) for c in raw_cidrs):
+                cidrs = [c.strip() for c in raw_cidrs]
+                unrestricted = any(c in ("0.0.0.0/0", "::/0") for c in cidrs)
+            else:
+                raise ValueError("Incomplete EKS endpoint configuration")
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "describe_cluster", **scanner._error(error)}],
+                f"EKS cluster inspection failed for {resource_id}.",
+            )
+        eks_data = {"status": "ok", "clusters": [{
+            "name": resource_id,
+            "endpoint_public_access": endpoint_public,
+            "public_access_cidrs": cidrs,
+            "public_endpoint_unrestricted": unrestricted,
+        }]}
+        remaining = check_eks_public_endpoint_unrestricted(eks_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"EKS cluster {resource_id} still exposes its public endpoint to 0.0.0.0/0 or ::/0.")
+        return ("verified_fixed", [], [], f"Verified fixed: EKS cluster {resource_id} no longer exposes an unrestricted public API endpoint.")
 
     return (
         "verification_incomplete",

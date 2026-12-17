@@ -1,6 +1,28 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **14 December 2026** (UTC).
+Updated: **15 December 2026** (UTC).
+
+## Extended AWS Scanners: KMS, Lambda, EKS, Aurora & CloudTrail Event Selectors (Phase 5.1) — 15 December 2026
+
+Implemented Phase 5.1 on branch `phase-5-1-extended-aws-scanners` (from `main` `a8c5e63`), expanding read-only AWS security coverage from 8 services / 14 rules to **11 services / 20 deterministic rules** while preserving strict `complete`/`partial`/`failed` coverage, unknown (`None`) guards, RBAC tool mapping, and target-specific post-fix verification:
+
+- **New & expanded AWS scanners (`backend/services/aws_scanner.py`):**
+  - Added `scan_kms(region)` inspecting KMS keys and `get_key_rotation_status` strictly on enabled customer-managed symmetric (`SYMMETRIC_DEFAULT`, `AWS_KMS`) keys without misclassifying AWS-managed/asymmetric/disabled keys as unknown.
+  - Added `scan_lambda(region)` inspecting resource-based policies (`get_policy`) for wildcard `Principal: "*"` statements lacking tenant/network restricting `Condition` keys (`aws:SourceAccount`, `aws:SourceArn`, `aws:PrincipalOrgID`, `aws:SourceVpc`, `aws:SourceIp`, etc.) and managed runtime metadata (skipping `PackageType == "Image"`).
+  - Added `scan_eks(region)` inspecting `describe_cluster` `resourcesVpcConfig` (`endpointPublicAccess` + `publicAccessCidrs` checking for `0.0.0.0/0` / `::/0`).
+  - Extended `scan_rds(region)` to inspect manual Aurora DB cluster snapshots (`describe_db_cluster_snapshots` + `describe_db_cluster_snapshot_attributes` for public `"all"` restore sharing).
+  - Extended `scan_cloudtrail(region)` with `get_event_selectors` parsing both legacy `EventSelectors` (`IncludeManagementEvents=True`, `ReadWriteType="All"`) and `AdvancedEventSelectors` (full `eventCategory=Management` without narrowing filters, plus split `readOnly=true`/`false` coverage) and recording `is_organization_trail` + `has_active_management_event_trail`.
+- **Six new deterministic rules, coverage & scoring (`backend/services/security_analyzer.py`, `backend/services/scan_coverage.py`, `backend/services/health_score.py`):**
+  - Added `KMS_KEY_ROTATION_DISABLED` (MEDIUM), `LAMBDA_PUBLIC_POLICY` (HIGH), `LAMBDA_RUNTIME_DEPRECATED` (MEDIUM), `EKS_PUBLIC_ENDPOINT_UNRESTRICTED` (HIGH), `RDS_CLUSTER_SNAPSHOT_PUBLIC` (HIGH), and `CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE` (MEDIUM — fires only when an active multi-region trail exists without full management event coverage, avoiding double-penalizing `CLOUDTRAIL_NOT_MULTI_REGION`).
+  - Registered `kms`, `lambda`, and `eks` in `SERVICE_ITEMS`, rule-level unknown tracking in `rule_coverage()`, and all 6 weights in `RULE_WEIGHTS`.
+- **MCP tools, RBAC, jobs, targeted verification & frontend UI (`backend/mcp_server.py`, `backend/services/rbac.py`, `backend/services/jobs.py`, `backend/docs_generator.py`, `backend/services/remediation_playbooks.py`, `frontend/src/api/awsIdentity.js`, `frontend/src/utils/assessment.js`, `frontend/src/components/panels/InfrastructurePanel.jsx`):**
+  - Exposed `scan_kms_keys`, `scan_lambda_functions`, and `scan_eks_clusters` (`viewer` role in `TOOL_MIN_ROLE`, included in `PRUNABLE_READ_OPERATIONS`, Swagger `AWS Scanning` group, and `full_aws_scan`).
+  - Added targeted `verify_remediation(execution_id)` support for all 6 new rules.
+  - Added `KMS`, `Lambda`, and `EKS` tiles/colors to `InfrastructurePanel` and `INFRASTRUCTURE_SERVICES` (11 services total), and updated IAM policy & scope docs in `docs/sandbox-acceptance.md`, `docs/release-checklist.md`, and `todo.md`.
+- **Verification (15 December 2026):**
+  - **Backend:** New `tests/test_phase5_1_extended_scanners.py` (**8/8 passed**) plus scanner/RBAC/playbooks/coverage/workflow/evidence/jobs/auth/costs/http/storage suites (**320 passed, 0 failed**) and `python -m compileall -q` passed.
+  - **Frontend:** `npm run lint` (0 warnings), `npm test` (**51/51**), and `npm run build` (**0 warnings**, `72.97 kB` main bundle) all passed.
+  - **Hygiene:** `git diff --check` passed.
 
 ## Cross-machine resume checkpoint — 14 December 2026
 

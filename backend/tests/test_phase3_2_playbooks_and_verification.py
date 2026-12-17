@@ -47,7 +47,7 @@ def _make_connection(clients):
 def phase32_env(tmp_path, monkeypatch):
     store = ExecutionStore(tmp_path / "data", tmp_path / "legacy.json")
     store.initialize()
-    clients = {name: Mock() for name in ("ec2", "s3", "s3control", "iam", "rds", "cloudtrail")}
+    clients = {name: Mock() for name in ("ec2", "s3", "s3control", "iam", "rds", "cloudtrail", "kms", "lambda", "eks")}
     conn = _make_connection(clients)
 
     monkeypatch.setattr("services.storage.get_execution_store", lambda: store)
@@ -72,8 +72,11 @@ def phase32_env(tmp_path, monkeypatch):
             "security_groups": {"status": "ok", "security_groups": [], "count": 0},
             "vpc": {"status": "ok", "vpcs": [], "count": 0},
             "ebs": {"status": "ok", "volumes": [], "count": 0},
-            "rds": {"status": "ok", "instances": [], "snapshots": [], "count": 0},
+            "rds": {"status": "ok", "instances": [], "snapshots": [], "cluster_snapshots": [], "count": 0},
             "cloudtrail": {"status": "ok", "trails": [], "count": 0, "has_active_multi_region_trail": True},
+            "kms": {"status": "ok", "keys": [], "count": 0},
+            "lambda": {"status": "ok", "functions": [], "count": 0},
+            "eks": {"status": "ok", "clusters": [], "count": 0},
         },
     )
     return SimpleNamespace(store=store, clients=clients, conn=conn, scan_id=scan_id, tmp_path=tmp_path)
@@ -471,8 +474,11 @@ def test_agent_run_uses_deterministic_s3_playbook_when_authorized_without_llm(ph
         "security_groups": {"status": "ok", "security_groups": [], "count": 0},
         "vpc": {"status": "ok", "vpcs": [], "count": 0},
         "ebs": {"status": "ok", "volumes": [], "count": 0},
-        "rds": {"status": "ok", "instances": [], "snapshots": [], "count": 0},
+        "rds": {"status": "ok", "instances": [], "snapshots": [], "cluster_snapshots": [], "count": 0},
         "cloudtrail": {"status": "ok", "trails": [], "count": 0, "has_active_multi_region_trail": True},
+        "kms": {"status": "ok", "keys": [], "count": 0},
+        "lambda": {"status": "ok", "functions": [], "count": 0},
+        "eks": {"status": "ok", "clusters": [], "count": 0},
     })
 
     llm_spy = AsyncMock(side_effect=AssertionError("LLM must not be called when deterministic playbook applies"))
@@ -636,6 +642,9 @@ def test_verify_remediation_iam_rds_snapshot_cloudtrail_and_default_vpc(phase32_
         "trailList": [{"Name": "org-trail", "TrailARN": "arn:aws:cloudtrail:eu-west-1:111111111111:trail/org", "IsMultiRegionTrail": True}]
     }
     env.clients["cloudtrail"].get_trail_status.return_value = {"IsLogging": True}
+    env.clients["cloudtrail"].get_event_selectors.return_value = {
+        "EventSelectors": [{"IncludeManagementEvents": True, "ReadWriteType": "All"}]
+    }
     assert playbooks.verify_remediation("exec-ct", store=env.store)["verification_status"] == "verified_fixed"
 
     # Default VPC deleted -> verified_fixed

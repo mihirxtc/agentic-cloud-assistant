@@ -79,8 +79,19 @@ credentials in `backend/.env`:
         "rds:DescribeDBInstances",
         "rds:DescribeDBSnapshots",
         "rds:DescribeDBSnapshotAttributes",
+        "rds:DescribeDBClusterSnapshots",
+        "rds:DescribeDBClusterSnapshotAttributes",
         "cloudtrail:DescribeTrails",
-        "cloudtrail:GetTrailStatus"
+        "cloudtrail:GetTrailStatus",
+        "cloudtrail:GetEventSelectors",
+        "kms:ListKeys",
+        "kms:DescribeKey",
+        "kms:GetKeyRotationStatus",
+        "lambda:ListFunctions",
+        "lambda:GetPolicy",
+        "lambda:GetFunctionConfiguration",
+        "eks:ListClusters",
+        "eks:DescribeCluster"
       ],
       "Resource": "*"
     },

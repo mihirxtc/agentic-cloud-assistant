@@ -88,8 +88,11 @@ def _complete_scan_with_finding():
         "security_groups": {"status": "ok", "security_groups": [], "count": 0},
         "vpc": {"status": "ok", "vpcs": [], "count": 0},
         "ebs": {"status": "ok", "volumes": [], "count": 0},
-        "rds": {"status": "ok", "instances": [], "snapshots": [], "count": 0},
+        "rds": {"status": "ok", "instances": [], "snapshots": [], "cluster_snapshots": [], "count": 0},
         "cloudtrail": {"status": "ok", "trails": [], "count": 0},
+        "kms": {"status": "ok", "keys": [], "count": 0},
+        "lambda": {"status": "ok", "functions": [], "count": 0},
+        "eks": {"status": "ok", "clusters": [], "count": 0},
     }
 
 

@@ -10,6 +10,9 @@ SERVICE_ITEMS = {
     "ebs": "volumes",
     "rds": "instances",
     "cloudtrail": "trails",
+    "kms": "keys",
+    "lambda": "functions",
+    "eks": "clusters",
 }
 
 
@@ -164,6 +167,8 @@ def rule_coverage(scan, services):
         "DEFAULT_VPC_IN_USE": ("vpc", lambda item: isinstance(item.get("is_default"), bool)),
         "EBS_VOLUME_UNENCRYPTED": ("ebs", lambda item: isinstance(item.get("encrypted"), bool)),
         "RDS_INSTANCE_PUBLIC": ("rds", lambda item: isinstance(item.get("publicly_accessible"), bool)),
+        "LAMBDA_PUBLIC_POLICY": ("lambda", lambda item: isinstance(item.get("has_public_policy"), bool)),
+        "EKS_PUBLIC_ENDPOINT_UNRESTRICTED": ("eks", lambda item: isinstance(item.get("public_endpoint_unrestricted"), bool)),
     }
     result = {}
     for rule, (service, known) in checks.items():
@@ -243,11 +248,12 @@ def rule_coverage(scan, services):
             "observed_count": key_observed,
         }
 
-    # Manual RDS snapshots
+    # Manual RDS snapshots & Aurora DB cluster snapshots
     rds_data = scan.get("rds", {}) if isinstance(scan.get("rds"), dict) else {}
     rds_state = services["rds"]["status"]
     if rds_state == "failed":
         result["RDS_SNAPSHOT_PUBLIC"] = {"status": "failed", "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
+        result["RDS_CLUSTER_SNAPSHOT_PUBLIC"] = {"status": "failed", "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
     else:
         snapshots = rds_data.get("snapshots", []) if "snapshots" in rds_data else []
         if not isinstance(snapshots, list):
@@ -265,16 +271,106 @@ def rule_coverage(scan, services):
                 "observed_count": len(snapshots),
             }
 
-    # Account-level CloudTrail multi-region rule
+        cluster_snaps = rds_data.get("cluster_snapshots", []) if "cluster_snapshots" in rds_data else []
+        if not isinstance(cluster_snaps, list):
+            result["RDS_CLUSTER_SNAPSHOT_PUBLIC"] = {"status": "partial", "unknown_resources": ["rds-cluster-snapshots"], "evaluated_count": 0, "observed_count": 0}
+        else:
+            csnap_unknown = [
+                snap.get("id") or "unknown"
+                for snap in cluster_snaps if isinstance(snap, dict) and not isinstance(snap.get("is_public"), bool)
+            ]
+            csnap_incomplete = rds_data.get("cluster_snapshots_inventory_complete") is False
+            result["RDS_CLUSTER_SNAPSHOT_PUBLIC"] = {
+                "status": "partial" if (csnap_unknown or csnap_incomplete) else rds_state,
+                "unknown_resources": csnap_unknown,
+                "evaluated_count": sum(isinstance(snap, dict) and isinstance(snap.get("is_public"), bool) for snap in cluster_snaps),
+                "observed_count": len(cluster_snaps),
+            }
+
+    # Account-level CloudTrail rules (multi-region + management event selectors)
     ct_data = scan.get("cloudtrail", {}) if isinstance(scan.get("cloudtrail"), dict) else {}
     ct_state = services["cloudtrail"]["status"]
     if ct_state == "failed":
         result["CLOUDTRAIL_NOT_MULTI_REGION"] = {"status": "failed", "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
-    elif "has_active_multi_region_trail" not in ct_data:
-        result["CLOUDTRAIL_NOT_MULTI_REGION"] = {"status": ct_state, "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
-    elif isinstance(ct_data.get("has_active_multi_region_trail"), bool):
-        result["CLOUDTRAIL_NOT_MULTI_REGION"] = {"status": ct_state, "unknown_resources": [], "evaluated_count": 1, "observed_count": 1}
+        result["CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE"] = {"status": "failed", "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
     else:
-        result["CLOUDTRAIL_NOT_MULTI_REGION"] = {"status": "partial", "unknown_resources": ["cloudtrail"], "evaluated_count": 0, "observed_count": 1}
+        if "has_active_multi_region_trail" not in ct_data:
+            result["CLOUDTRAIL_NOT_MULTI_REGION"] = {"status": ct_state, "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
+        elif isinstance(ct_data.get("has_active_multi_region_trail"), bool):
+            result["CLOUDTRAIL_NOT_MULTI_REGION"] = {"status": ct_state, "unknown_resources": [], "evaluated_count": 1, "observed_count": 1}
+        else:
+            result["CLOUDTRAIL_NOT_MULTI_REGION"] = {"status": "partial", "unknown_resources": ["cloudtrail"], "evaluated_count": 0, "observed_count": 1}
+
+        if "has_active_management_event_trail" not in ct_data or ct_data.get("has_active_multi_region_trail") is False:
+            result["CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE"] = {"status": ct_state, "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
+        elif isinstance(ct_data.get("has_active_management_event_trail"), bool):
+            result["CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE"] = {"status": ct_state, "unknown_resources": [], "evaluated_count": 1, "observed_count": 1}
+        else:
+            result["CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE"] = {
+                "status": "partial",
+                "unknown_resources": ["cloudtrail-event-selectors"],
+                "evaluated_count": 0,
+                "observed_count": 1,
+            }
+
+    # KMS automatic rotation (applicable only to enabled customer-managed symmetric AWS_KMS keys)
+    kms_data = scan.get("kms", {}) if isinstance(scan.get("kms"), dict) else {}
+    kms_state = services["kms"]["status"]
+    if kms_state == "failed":
+        result["KMS_KEY_ROTATION_DISABLED"] = {"status": "failed", "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
+    else:
+        kms_keys = kms_data.get("keys", []) if isinstance(kms_data.get("keys"), list) else []
+        kms_unknown = []
+        kms_evaluated = 0
+        kms_observed = 0
+        for key in kms_keys:
+            if not isinstance(key, dict):
+                kms_observed += 1
+                kms_unknown.append("unknown")
+                continue
+            applicable = key.get("rotation_applicable")
+            if applicable is False:
+                continue
+            kms_observed += 1
+            if applicable is True and isinstance(key.get("key_rotation_enabled"), bool):
+                kms_evaluated += 1
+            else:
+                kms_unknown.append(key.get("id") or "unknown")
+        result["KMS_KEY_ROTATION_DISABLED"] = {
+            "status": "partial" if kms_unknown else kms_state,
+            "unknown_resources": kms_unknown,
+            "evaluated_count": kms_evaluated,
+            "observed_count": kms_observed,
+        }
+
+    # Lambda deprecated managed runtimes (skip container-image functions)
+    lambda_data = scan.get("lambda", {}) if isinstance(scan.get("lambda"), dict) else {}
+    lambda_state = services["lambda"]["status"]
+    if lambda_state == "failed":
+        result["LAMBDA_RUNTIME_DEPRECATED"] = {"status": "failed", "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
+    else:
+        fns = lambda_data.get("functions", []) if isinstance(lambda_data.get("functions"), list) else []
+        rt_unknown = []
+        rt_evaluated = 0
+        rt_observed = 0
+        for fn in fns:
+            if not isinstance(fn, dict):
+                rt_observed += 1
+                rt_unknown.append("unknown")
+                continue
+            if fn.get("package_type") == "Image":
+                continue
+            rt_observed += 1
+            runtime = fn.get("runtime")
+            if isinstance(runtime, str) and runtime.strip():
+                rt_evaluated += 1
+            else:
+                rt_unknown.append(fn.get("name") or fn.get("id") or "unknown")
+        result["LAMBDA_RUNTIME_DEPRECATED"] = {
+            "status": "partial" if rt_unknown else lambda_state,
+            "unknown_resources": rt_unknown,
+            "evaluated_count": rt_evaluated,
+            "observed_count": rt_observed,
+        }
 
     return result

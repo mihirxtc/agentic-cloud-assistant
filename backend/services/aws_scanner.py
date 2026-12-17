@@ -2,6 +2,7 @@
 import concurrent.futures
 from functools import partial, wraps
 from datetime import datetime, timezone
+import json
 
 from services.aws_connection import get_connection
 from botocore.exceptions import ClientError
@@ -294,12 +295,15 @@ def scan_ebs(region: str = "") -> dict:
 
 @_scan("instances")
 def scan_rds(region: str = "") -> dict:
-    """Inspect RDS DB instances and manual DB snapshots for public exposure."""
+    """Inspect RDS DB instances, manual DB snapshots, and manual Aurora cluster snapshots."""
     client = get_connection(region).client("rds", region_name=region)
     raw_instances, inst_errors = _pages(client, "describe_db_instances", "DBInstances")
     raw_snapshots, snap_list_errors = _pages(client, "describe_db_snapshots", "DBSnapshots", SnapshotType="manual")
-    errors = list(inst_errors) + list(snap_list_errors)
-    inventory_complete = not inst_errors and not snap_list_errors
+    raw_cluster_snapshots, cluster_snap_list_errors = _pages(
+        client, "describe_db_cluster_snapshots", "DBClusterSnapshots", SnapshotType="manual"
+    )
+    errors = list(inst_errors) + list(snap_list_errors) + list(cluster_snap_list_errors)
+    inventory_complete = not inst_errors and not snap_list_errors and not cluster_snap_list_errors
 
     instances = [{
         "id": db.get("DBInstanceIdentifier", ""),
@@ -345,20 +349,118 @@ def scan_rds(region: str = "") -> dict:
         })
         errors.extend({"resource_id": snap_id, **error} for error in snap_errors)
 
+    cluster_snapshots = []
+    for snap in raw_cluster_snapshots:
+        snap_id = snap.get("DBClusterSnapshotIdentifier", "")
+        snap_errors = []
+        is_public = None
+        try:
+            attrs = client.describe_db_cluster_snapshot_attributes(DBClusterSnapshotIdentifier=snap_id)
+            result_obj = attrs.get("DBClusterSnapshotAttributesResult")
+            attr_list = result_obj.get("DBClusterSnapshotAttributes") if isinstance(result_obj, dict) else None
+            if not isinstance(attr_list, list):
+                raise ValueError("Invalid cluster snapshot attributes response")
+            restore_values = [
+                val
+                for attr in attr_list
+                if isinstance(attr, dict) and attr.get("AttributeName") == "restore"
+                for val in (attr.get("AttributeValues") or [])
+            ]
+            is_public = "all" in restore_values
+        except Exception as error:
+            snap_errors.append({"operation": "describe_db_cluster_snapshot_attributes", **_error(error)})
+        cluster_snapshots.append({
+            "id": snap_id,
+            "db_cluster_id": snap.get("DBClusterIdentifier", ""),
+            "engine": snap.get("Engine", ""),
+            "status": snap.get("Status", ""),
+            "encrypted": snap.get("StorageEncrypted") if isinstance(snap.get("StorageEncrypted"), bool) else None,
+            "is_public": is_public,
+            "errors": snap_errors,
+            "coverage": "partial" if snap_errors else "complete",
+        })
+        errors.extend({"resource_id": snap_id, **error} for error in snap_errors)
+
     result = _result("instances", instances, errors, inventory_complete)
-    if snapshots and result["coverage"] == "failed":
+    if (snapshots or cluster_snapshots) and result["coverage"] == "failed":
         result["coverage"] = "partial"
         result["status"] = "partial"
     result["snapshots"] = snapshots
     result["snapshot_count"] = len(snapshots)
     result["snapshots_inventory_complete"] = not snap_list_errors
-    result["scope"] = "RDS DB instances and manual DB snapshots in the selected region. Aurora cluster snapshots are not assessed."
+    result["cluster_snapshots"] = cluster_snapshots
+    result["cluster_snapshot_count"] = len(cluster_snapshots)
+    result["cluster_snapshots_inventory_complete"] = not cluster_snap_list_errors
+    result["scope"] = "RDS DB instances, manual DB snapshots, and manual Aurora DB cluster snapshots in the selected region."
     return result
+
+
+def _trail_logs_all_management_events(selectors_resp: dict) -> bool:
+    """Return True if legacy or advanced event selectors capture all Read+Write management events."""
+    if not isinstance(selectors_resp, dict):
+        raise ValueError("Invalid CloudTrail get_event_selectors response")
+    legacy = selectors_resp.get("EventSelectors")
+    advanced = selectors_resp.get("AdvancedEventSelectors")
+    if not isinstance(legacy, list) and not isinstance(advanced, list):
+        raise ValueError("Invalid CloudTrail get_event_selectors response")
+
+    if isinstance(legacy, list):
+        for sel in legacy:
+            if (
+                isinstance(sel, dict)
+                and sel.get("IncludeManagementEvents") is True
+                and sel.get("ReadWriteType") == "All"
+            ):
+                return True
+
+    if isinstance(advanced, list):
+        covered_read = False
+        covered_write = False
+        for sel in advanced:
+            if not isinstance(sel, dict):
+                continue
+            fields = sel.get("FieldSelectors")
+            if not isinstance(fields, list):
+                continue
+            is_mgmt = False
+            narrowed = False
+            read_only_values = None
+            for fs in fields:
+                if not isinstance(fs, dict):
+                    narrowed = True
+                    continue
+                field_name = fs.get("Field")
+                equals = fs.get("Equals")
+                not_equals = fs.get("NotEquals")
+                if field_name == "eventCategory":
+                    if isinstance(equals, list) and "Management" in equals:
+                        is_mgmt = True
+                    if isinstance(not_equals, list) and "Management" in not_equals:
+                        is_mgmt = False
+                elif field_name == "readOnly":
+                    if isinstance(equals, list) and equals:
+                        read_only_values = {str(v).lower() for v in equals}
+                    else:
+                        narrowed = True
+                else:
+                    # Extra filter (eventSource, eventName, resources.type, etc.) narrows management coverage.
+                    narrowed = True
+            if is_mgmt and not narrowed:
+                if read_only_values is None:
+                    return True
+                if "true" in read_only_values:
+                    covered_read = True
+                if "false" in read_only_values:
+                    covered_write = True
+        if covered_read and covered_write:
+            return True
+
+    return False
 
 
 @_scan("trails")
 def scan_cloudtrail(region: str = "") -> dict:
-    """Inspect CloudTrail trails and multi-region logging status."""
+    """Inspect CloudTrail trails, multi-region logging status, and management event selectors."""
     client = get_connection(region).client("cloudtrail", region_name=region)
     errors = []
     raw_trails = []
@@ -378,8 +480,10 @@ def scan_cloudtrail(region: str = "") -> dict:
         name = trail.get("Name", "")
         arn = trail.get("TrailARN", "")
         is_multi_region = trail.get("IsMultiRegionTrail") if isinstance(trail.get("IsMultiRegionTrail"), bool) else None
+        is_org_trail = trail.get("IsOrganizationTrail") if isinstance(trail.get("IsOrganizationTrail"), bool) else None
         log_validation = trail.get("LogFileValidationEnabled") if isinstance(trail.get("LogFileValidationEnabled"), bool) else None
         is_logging = None
+        logs_all_management_events = None
         trail_errors = []
         try:
             status_resp = client.get_trail_status(Name=arn or name)
@@ -389,13 +493,20 @@ def scan_cloudtrail(region: str = "") -> dict:
             is_logging = logging_val
         except Exception as error:
             trail_errors.append({"operation": "get_trail_status", **_error(error)})
+        try:
+            selectors_resp = client.get_event_selectors(TrailName=arn or name)
+            logs_all_management_events = _trail_logs_all_management_events(selectors_resp)
+        except Exception as error:
+            trail_errors.append({"operation": "get_event_selectors", **_error(error)})
         trails.append({
             "name": name,
             "arn": arn,
             "home_region": trail.get("HomeRegion", ""),
             "s3_bucket": trail.get("S3BucketName", ""),
             "is_multi_region": is_multi_region,
+            "is_organization_trail": is_org_trail,
             "is_logging": is_logging,
+            "logs_all_management_events": logs_all_management_events,
             "log_file_validation_enabled": log_validation,
             "errors": trail_errors,
             "coverage": "partial" if trail_errors else "complete",
@@ -412,9 +523,299 @@ def scan_cloudtrail(region: str = "") -> dict:
     else:
         has_active_multi_region = False
 
+    if any(
+        t["is_multi_region"] is True
+        and t["is_logging"] is True
+        and t["logs_all_management_events"] is True
+        for t in trails
+    ):
+        has_active_mgmt_events = True
+    elif not inventory_complete or any(
+        t["is_multi_region"] is None
+        or (t["is_multi_region"] is True and t["is_logging"] is None)
+        or (t["is_multi_region"] is True and t["is_logging"] is True and t["logs_all_management_events"] is None)
+        for t in trails
+    ):
+        has_active_mgmt_events = None
+    else:
+        has_active_mgmt_events = False
+
     result = _result("trails", trails, errors, inventory_complete)
     result["has_active_multi_region_trail"] = has_active_multi_region
-    result["scope"] = "CloudTrail trails visible in the selected region (including shadow trails). Event selectors and organization trails are not assessed."
+    result["has_active_management_event_trail"] = has_active_mgmt_events
+    result["scope"] = "CloudTrail trails visible in the selected region (including shadow trails), logging status, and management event selectors."
+    return result
+
+
+@_scan("keys")
+def scan_kms(region: str = "") -> dict:
+    """Inspect KMS keys and automatic rotation status for enabled customer-managed symmetric keys."""
+    client = get_connection(region).client("kms", region_name=region)
+    raw_keys, errors = _pages(client, "list_keys", "Keys")
+    inventory_complete = not errors
+    keys = []
+    for item in raw_keys:
+        key_id = item.get("KeyId", "")
+        key_arn = item.get("KeyArn", "")
+        key_errors = []
+        key_manager = None
+        key_state = None
+        key_spec = None
+        key_usage = None
+        origin = None
+        description = ""
+        rotation_applicable = None
+        key_rotation_enabled = None
+        try:
+            desc = client.describe_key(KeyId=key_id)
+            meta = desc.get("KeyMetadata") if isinstance(desc, dict) else None
+            if not isinstance(meta, dict):
+                raise ValueError("Invalid KMS describe_key response")
+            key_arn = meta.get("Arn") or key_arn
+            key_manager = meta.get("KeyManager")
+            key_state = meta.get("KeyState")
+            key_spec = meta.get("KeySpec") or meta.get("CustomerMasterKeySpec") or "SYMMETRIC_DEFAULT"
+            key_usage = meta.get("KeyUsage") or ""
+            origin = meta.get("Origin") or "AWS_KMS"
+            description = meta.get("Description") or ""
+            rotation_applicable = (
+                key_manager == "CUSTOMER"
+                and key_state == "Enabled"
+                and key_spec == "SYMMETRIC_DEFAULT"
+                and origin == "AWS_KMS"
+            )
+            if rotation_applicable:
+                try:
+                    rot = client.get_key_rotation_status(KeyId=key_id)
+                    rot_val = rot.get("KeyRotationEnabled") if isinstance(rot, dict) else None
+                    if not isinstance(rot_val, bool):
+                        raise ValueError("Invalid KMS get_key_rotation_status response")
+                    key_rotation_enabled = rot_val
+                except Exception as error:
+                    key_errors.append({"operation": "get_key_rotation_status", **_error(error)})
+        except Exception as error:
+            key_errors.append({"operation": "describe_key", **_error(error)})
+        keys.append({
+            "id": key_id,
+            "arn": key_arn,
+            "key_manager": key_manager,
+            "key_state": key_state,
+            "key_spec": key_spec,
+            "key_usage": key_usage,
+            "origin": origin,
+            "description": description,
+            "rotation_applicable": rotation_applicable,
+            "key_rotation_enabled": key_rotation_enabled,
+            "errors": key_errors,
+            "coverage": "partial" if key_errors else "complete",
+        })
+        errors.extend({"resource_id": key_id or "unknown", **error} for error in key_errors)
+
+    result = _result("keys", keys, errors, inventory_complete)
+    result["scope"] = (
+        "Customer- and AWS-managed KMS keys in the selected region. "
+        "Automatic key rotation is assessed on enabled customer-managed symmetric (AWS_KMS) keys."
+    )
+    return result
+
+
+_RESTRICTING_CONDITION_KEYS = frozenset({
+    "aws:sourceaccount",
+    "aws:sourcearn",
+    "aws:principalorgid",
+    "aws:principalorgpaths",
+    "aws:principalaccount",
+    "aws:sourcevpc",
+    "aws:sourcevpce",
+    "aws:sourceip",
+})
+_RESTRICTING_CONDITION_OPS = frozenset({
+    "stringequals",
+    "stringequalsignorecase",
+    "stringlike",
+    "arnequals",
+    "arnlike",
+    "ipaddress",
+    "foranyvalue:stringequals",
+    "forallvalues:stringequals",
+    "foranyvalue:stringlike",
+    "forallvalues:stringlike",
+})
+
+
+def _principal_is_wildcard(principal) -> bool:
+    if principal == "*":
+        return True
+    if isinstance(principal, dict):
+        for val in principal.values():
+            if val == "*":
+                return True
+            if isinstance(val, list) and any(item == "*" for item in val):
+                return True
+    return False
+
+
+def _statement_has_restricting_condition(condition) -> bool:
+    if not isinstance(condition, dict) or not condition:
+        return False
+    for op, pairs in condition.items():
+        if not isinstance(op, str) or op.lower() not in _RESTRICTING_CONDITION_OPS:
+            continue
+        if not isinstance(pairs, dict):
+            continue
+        for key, value in pairs.items():
+            if not isinstance(key, str) or key.lower() not in _RESTRICTING_CONDITION_KEYS:
+                continue
+            vals = value if isinstance(value, list) else [value]
+            if vals and all(isinstance(v, str) and v.strip() and v.strip() != "*" for v in vals):
+                return True
+    return False
+
+
+def _lambda_policy_public_statements(policy_raw: str) -> list:
+    if not isinstance(policy_raw, str) or not policy_raw.strip():
+        raise ValueError("Invalid Lambda policy document")
+    doc = json.loads(policy_raw)
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid Lambda policy document")
+    raw_stmts = doc.get("Statement")
+    if isinstance(raw_stmts, dict):
+        stmts = [raw_stmts]
+    elif isinstance(raw_stmts, list):
+        stmts = raw_stmts
+    else:
+        raise ValueError("Invalid Lambda policy Statement field")
+    public_stmts = []
+    for stmt in stmts:
+        if not isinstance(stmt, dict):
+            continue
+        if stmt.get("Effect") != "Allow":
+            continue
+        if not _principal_is_wildcard(stmt.get("Principal")):
+            continue
+        if _statement_has_restricting_condition(stmt.get("Condition")):
+            continue
+        public_stmts.append({
+            "sid": stmt.get("Sid") or "",
+            "action": stmt.get("Action"),
+        })
+    return public_stmts
+
+
+@_scan("functions")
+def scan_lambda(region: str = "") -> dict:
+    """Inspect Lambda functions for public resource policies and deprecated runtimes."""
+    client = get_connection(region).client("lambda", region_name=region)
+    raw_fns, errors = _pages(client, "list_functions", "Functions")
+    inventory_complete = not errors
+    functions = []
+    for fn in raw_fns:
+        name = fn.get("FunctionName", "")
+        arn = fn.get("FunctionArn", "")
+        package_type = fn.get("PackageType") or "Zip"
+        runtime = fn.get("Runtime") or ""
+        fn_errors = []
+        has_public_policy = None
+        public_statements = []
+        try:
+            resp = client.get_policy(FunctionName=name)
+            policy_raw = resp.get("Policy") if isinstance(resp, dict) else None
+            public_statements = _lambda_policy_public_statements(policy_raw)
+            has_public_policy = bool(public_statements)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                has_public_policy = False
+                public_statements = []
+            else:
+                fn_errors.append({"operation": "get_policy", **_error(error)})
+        except Exception as error:
+            fn_errors.append({"operation": "get_policy", **_error(error)})
+        functions.append({
+            "name": name,
+            "id": name,
+            "arn": arn,
+            "package_type": package_type,
+            "runtime": runtime,
+            "role": fn.get("Role", ""),
+            "last_modified": fn.get("LastModified", ""),
+            "vpc_id": (fn.get("VpcConfig") or {}).get("VpcId") or None,
+            "has_public_policy": has_public_policy,
+            "public_statements": public_statements,
+            "errors": fn_errors,
+            "coverage": "partial" if fn_errors else "complete",
+        })
+        errors.extend({"resource_id": name or "unknown", **error} for error in fn_errors)
+
+    result = _result("functions", functions, errors, inventory_complete)
+    result["scope"] = (
+        "Lambda functions in the selected region. Resource-based policy public exposure and "
+        "deprecated managed runtimes are assessed; execution role IAM policies and function URLs are not assessed."
+    )
+    return result
+
+
+@_scan("clusters")
+def scan_eks(region: str = "") -> dict:
+    """Inspect EKS clusters for unrestricted public Kubernetes API endpoints."""
+    client = get_connection(region).client("eks", region_name=region)
+    raw_names, errors = _pages(client, "list_clusters", "clusters")
+    inventory_complete = not errors
+    clusters = []
+    for name in raw_names:
+        cluster_errors = []
+        arn = ""
+        version = ""
+        status = ""
+        vpc_id = None
+        endpoint_public = None
+        endpoint_private = None
+        public_cidrs = None
+        public_endpoint_unrestricted = None
+        try:
+            resp = client.describe_cluster(name=name)
+            cluster = resp.get("cluster") if isinstance(resp, dict) else None
+            if not isinstance(cluster, dict):
+                raise ValueError("Invalid EKS describe_cluster response")
+            arn = cluster.get("arn", "")
+            version = cluster.get("version", "")
+            status = cluster.get("status", "")
+            vpc_cfg = cluster.get("resourcesVpcConfig")
+            if isinstance(vpc_cfg, dict):
+                vpc_id = vpc_cfg.get("vpcId")
+                if isinstance(vpc_cfg.get("endpointPublicAccess"), bool):
+                    endpoint_public = vpc_cfg["endpointPublicAccess"]
+                if isinstance(vpc_cfg.get("endpointPrivateAccess"), bool):
+                    endpoint_private = vpc_cfg["endpointPrivateAccess"]
+                raw_cidrs = vpc_cfg.get("publicAccessCidrs")
+                if isinstance(raw_cidrs, list) and all(isinstance(c, str) for c in raw_cidrs):
+                    public_cidrs = [c.strip() for c in raw_cidrs]
+            if endpoint_public is False:
+                public_endpoint_unrestricted = False
+            elif endpoint_public is True and public_cidrs is not None:
+                public_endpoint_unrestricted = any(c in ("0.0.0.0/0", "::/0") for c in public_cidrs)
+        except Exception as error:
+            cluster_errors.append({"operation": "describe_cluster", **_error(error)})
+        clusters.append({
+            "name": name,
+            "id": name,
+            "arn": arn,
+            "version": version,
+            "status": status,
+            "vpc_id": vpc_id,
+            "endpoint_public_access": endpoint_public,
+            "endpoint_private_access": endpoint_private,
+            "public_access_cidrs": public_cidrs,
+            "public_endpoint_unrestricted": public_endpoint_unrestricted,
+            "errors": cluster_errors,
+            "coverage": "partial" if cluster_errors else "complete",
+        })
+        errors.extend({"resource_id": name or "unknown", **error} for error in cluster_errors)
+
+    result = _result("clusters", clusters, errors, inventory_complete)
+    result["scope"] = (
+        "EKS clusters in the selected region. Kubernetes API endpoint public CIDR exposure is assessed; "
+        "node groups, Kubernetes RBAC, and pod security are not assessed."
+    )
     return result
 
 
