@@ -88,3 +88,49 @@ test('interrupted outcome is inspected and reconciled without stale error', asyn
   await detail.screenshot({ path: 'test-results/reconciled-job.png' })
   expect(errors).toEqual([])
 })
+
+test('multi-region posture trends, compliance catalog and playbooks render cleanly', async ({ page }) => {
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  await login(page)
+
+  // PostureTrendsPanel renders seeded multi-region snapshots with complete vs partial separation
+  const postureSection = page.locator('section.aca-panel').filter({
+    hasText: 'Multi-Region & Multi-Account Posture Trends',
+  })
+  await expect(postureSection).toBeVisible()
+  await expect(postureSection).toContainText('2 scope(s) · 3 snapshot(s)')
+  await expect(postureSection).toContainText('eu-west-1')
+  await expect(postureSection).toContainText('us-east-1')
+  await expect(postureSection).toContainText('100/100')
+  await expect(postureSection).toContainText('PARTIAL')
+
+  // Region filter narrows the posture trends panel cleanly
+  await postureSection.getByLabel('Filter posture trends by region').selectOption('eu-west-1')
+  await expect(postureSection).toContainText('1 scope(s) · 2 snapshot(s)')
+
+  // Verify authenticated compliance mapping & deterministic playbook catalogs over HTTP
+  const sessionResp = await page.request.get('/auth/session')
+  expect(sessionResp.ok()).toBeTruthy()
+  const { csrf_token: csrfToken } = await sessionResp.json()
+  expect(csrfToken).toBeTruthy()
+
+  const complianceResp = await page.request.post('/tools/get_compliance_mapping', {
+    headers: { 'X-CSRF-Token': csrfToken, Origin: new URL(page.url()).origin },
+    data: { framework: '' },
+  })
+  expect(complianceResp.ok()).toBeTruthy()
+  const complianceData = await complianceResp.json()
+  expect(complianceData.mapped_rule_count).toBe(20)
+  expect(Object.keys(complianceData.frameworks).sort()).toEqual(['CIS_AWS_3_0', 'SOC2'])
+
+  const playbooksResp = await page.request.post('/tools/list_remediation_playbooks', {
+    headers: { 'X-CSRF-Token': csrfToken, Origin: new URL(page.url()).origin },
+    data: { rule: '' },
+  })
+  expect(playbooksResp.ok()).toBeTruthy()
+  const playbooksData = await playbooksResp.json()
+  expect(playbooksData.count).toBe(8)
+
+  expect(errors).toEqual([])
+})

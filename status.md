@@ -2,6 +2,25 @@
 
 Updated: **23 December 2026** (UTC).
 
+## CI/CD Release Automation, Playwright E2E & Documentation Sync (Phase 5.4) — 23 December 2026
+
+Completed Phase 5.4 (wrapping up all planned Phase 5 roadmap items) on branch `phase-5-4-release-ci-and-docs` (stacked on Phase 5.3 `d391579`):
+
+- **Tag-triggered container release workflow (`.github/workflows/release.yml`):**
+  - Triggers on `v*.*.*` tags (plus `workflow_dispatch` with `publish_images=false` dry-run mode).
+  - Enforces a full pre-build `verify` gate (backend `pytest`, launcher tests, frontend `lint`/`test`/`build`, and `runner.smoke` isolation check) before building the 5-image matrix (`aca-backend`, `aca-frontend`, `aca-terraform-runner`, `aca-terraform-egress`, `aca-terraform-job`).
+  - Publishes Buildx SLSA provenance, SPDX SBOM JSONs (`anchore/sbom-action`), immutable image digests (`RELEASE_DIGESTS.txt`), and `SHA256SUMS.txt` attached to the GitHub Release (auto-marking prerelease tags).
+- **Playwright E2E expansion (`backend/tests/browser_runtime.py`, `frontend/e2e/workflow.spec.js`):**
+  - Seeded deterministic multi-region scan snapshots (`eu-west-1` complete before/after + `us-east-1` partial) in `browser_runtime.py` without AWS calls.
+  - Added Chromium E2E test verifying `PostureTrendsPanel` rendering, region filtering, CSRF-authenticated `/tools/get_compliance_mapping` (20 rules across `CIS_AWS_3_0`/`SOC2`), and `/tools/list_remediation_playbooks` (8 playbooks).
+- **Documentation & architecture refresh (`README.md`, `docs/architecture.md`, `backend/tests/test_phase5_4_release_and_ci.py`):**
+  - Updated `README.md` to accurately describe all 11 AWS services, 20 rules, CIS AWS v3.0 / SOC 2 compliance, 8 playbooks, multi-region/multi-account posture trends, RBAC/OIDC, cross-account scheduling, and CI/CD release artifacts.
+  - Added `docs/architecture.md` with up-to-date Mermaid diagrams for system trust boundaries, scan-to-remediation-to-verification sequence, RBAC/cross-account auth, and SQLite schema v8 / five-volume persistence.
+  - Added pure-Python regression tests in `backend/tests/test_phase5_4_release_and_ci.py`.
+- **Verification (23 December 2026 — bare Python 3.14 stdlib host without `.venv` / Node):**
+  - `python3 -m compileall -q`, `git diff --check`, and all 4 tests in `tests/test_phase5_4_release_and_ci.py` passed directly under Python 3.14.
+  - **Pending full CI/local verification (requires `.venv` + Node 22 + Playwright):** full `pytest`, `npm run lint && npm test && npm run build`, and `npm run test:e2e`.
+
 ## Multi-Region & Multi-Account Posture Trends (Phase 5.3) — 23 December 2026
 
 Implemented Phase 5.3 on branch `phase-5-3-posture-trends` (stacked on Phase 5.2 `7ecdb6d`), adding historical posture trend aggregation across AWS accounts and regions plus read-only multi-region posture scans:
