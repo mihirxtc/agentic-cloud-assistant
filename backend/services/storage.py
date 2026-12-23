@@ -535,6 +535,18 @@ class ExecutionStore:
         assessed = assessment({**services, "aws_identity": identity}, finding_states=finding_states)
         findings = [self._sanitize_finding(item) for item in assessed["findings"]]
         recorded_at = datetime.now(timezone.utc).isoformat()
+        raw_comp = assessed.get("compliance", {}).get("frameworks", {}) if isinstance(assessed.get("compliance"), dict) else {}
+        compact_compliance = {
+            fw_id: {
+                "passed": fw.get("passed", 0),
+                "failed": fw.get("failed", 0),
+                "unknown": fw.get("unknown", 0),
+                "not_applicable": fw.get("not_applicable", 0),
+                "pass_rate_pct": fw.get("pass_rate_pct"),
+            }
+            for fw_id, fw in raw_comp.items()
+            if isinstance(fw, dict)
+        }
         record = {
             "scan_id": scan_id,
             "aws_identity": identity,
@@ -546,7 +558,9 @@ class ExecutionStore:
             "active_findings_count": assessed["active_findings_count"],
             "suppressed_findings_count": assessed["suppressed_findings_count"],
             "severity_counts": assessed["severity_counts"],
+            "active_severity_counts": assessed["active_severity_counts"],
             "health_score": assessed["health_score"],
+            "compliance_summary": compact_compliance,
         }
         with self._connection() as connection:
             connection.execute("INSERT INTO scans VALUES (?, ?)", (scan_id, json.dumps(record)))

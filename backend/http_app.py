@@ -700,6 +700,26 @@ def create_app():
         report = evaluate_alerts(store)
         return JSONResponse(report, status_code=503 if report['status'] == 'critical' else 200)
 
+    @app.get('/reports/posture/trends', tags=['Reports'], summary='Aggregate multi-region and multi-account security posture trends')
+    def get_posture_trends_route(
+        account_id: str = '',
+        region: str = '',
+        days: int = 30,
+        limit: int = 200,
+    ):
+        _require("viewer", "GET /reports/posture/trends")
+        from services.posture_trends import build_posture_trends
+        try:
+            return build_posture_trends(
+                store,
+                account_id=account_id,
+                region=region,
+                days=days,
+                limit=limit,
+            )
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+
     @app.get('/reports/evidence', tags=['Reports'], summary='Export a redacted before/after workflow evidence report')
     def export_evidence(
         execution_id: str = '',

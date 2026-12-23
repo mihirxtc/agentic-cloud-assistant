@@ -2,6 +2,24 @@
 
 Updated: **23 December 2026** (UTC).
 
+## Multi-Region & Multi-Account Posture Trends (Phase 5.3) — 23 December 2026
+
+Implemented Phase 5.3 on branch `phase-5-3-posture-trends` (stacked on Phase 5.2 `7ecdb6d`), adding historical posture trend aggregation across AWS accounts and regions plus read-only multi-region posture scans:
+
+- **Posture trend aggregation & multi-region read-only scanner (`backend/services/posture_trends.py`, `backend/services/storage.py`):**
+  - Extended `ExecutionStore.record_scan()` to persist compact `active_severity_counts` and `compliance_summary` counts on new scan records (backwards-compatible with older stored scans, zero schema migration needed, never storing raw inventory or secrets).
+  - Added `build_posture_trends(store, account_id, region, days, limit)` joining persisted scan snapshots with registered `aws_accounts` display names, computing chronological trend series, per-`(account_id, region)` latest summaries with `score_delta` and `active_findings_delta`, and fleet-wide rollups. Incomplete/failed scans always report `health_score: None` and are excluded from numeric score averages.
+  - Added `run_multi_region_scan(regions, account_id)` validating bounded batches (up to 8 unique regions), verifying STS identity per region, recording each regional snapshot, and reporting `complete` / `partial` / `failed` without aborting remaining regions on single-region failure.
+- **Authenticated HTTP route, MCP tools, RBAC & job pruning (`backend/http_app.py`, `backend/mcp_server.py`, `backend/services/rbac.py`, `backend/docs_generator.py`, `backend/services/jobs.py`):**
+  - Added `GET /reports/posture/trends` (`viewer` role; already covered by Nginx/Vite `/reports` proxies).
+  - Added `get_posture_trends` and durable read-only `scan_multi_region_posture` MCP tools (`viewer` role in `TOOL_MIN_ROLE`, registered in `docs_generator.py` and `PRUNABLE_READ_OPERATIONS`).
+- **Frontend posture trends dashboard (`frontend/src/api/posture.js`, `frontend/src/api/awsIdentity.js`, `frontend/src/utils/posture.js`, `frontend/src/components/panels/PostureTrendsPanel.jsx`, `frontend/src/components/Dashboard.jsx`):**
+  - Added lazy-loaded `PostureTrendsPanel` with account/region/timeframe (`7d`/`30d`/`90d`) filters, Recharts Check Score (`connectNulls={false}`) and Active Findings by Severity trend charts, per-`(account, region)` fleet posture table with deltas, and an opt-in read-only **Multi-Region Scan** trigger when AWS identity is verified.
+- **Verification (23 December 2026 — bare Python 3.14 stdlib host without `.venv` / Node):**
+  - `python3 -m compileall -q` across all backend modules & tests passed; `git diff --check` passed.
+  - Pure-stdlib verification harness passed end-to-end against SQLite `ExecutionStore` (multi-account/multi-region trend aggregation, `Sandbox EU` account join, `score_delta` / `active_findings_delta`, partial-scan `health_score=None`, multi-region partial failure handling, RBAC, and `PRUNABLE_READ_OPERATIONS`).
+  - **Pending full CI/local verification (requires `.venv` + Node 22):** `pytest` (`tests/test_phase5_3_posture_trends.py`) and `npm run lint && npm test && npm run build` (`tests/posture.test.js`).
+
 ## Compliance Framework Mapping (CIS AWS v3.0 / SOC 2) & Additional Remediation Playbooks (Phase 5.2) — 23 December 2026
 
 Implemented Phase 5.2 on branch `phase-5-2-compliance-and-playbooks` (from `main` `0d10b9c`), mapping all 20 built-in deterministic rules to CIS AWS Foundations Benchmark v3.0 and SOC 2 Trust Services Criteria and adding 3 policy-validated remediation playbooks (8 total):

@@ -4,7 +4,7 @@ const regionParameters = {
   full_aws_scan: 'region', scan_ec2_instances: 'region', scan_s3_buckets: 'region', scan_iam_users: 'region',
   scan_security_groups_detail: 'region', scan_vpc_detail: 'region', scan_ebs_volumes: 'region',
   scan_rds_resources: 'region', scan_cloudtrail_trails: 'region', scan_kms_keys: 'region',
-  scan_lambda_functions: 'region', scan_eks_clusters: 'region', scan_sg_usage_tool: 'region',
+  scan_lambda_functions: 'region', scan_eks_clusters: 'region', scan_multi_region_posture: 'region', scan_sg_usage_tool: 'region',
   run_security_analysis_with_summary: 'region', estimate_costs: 'region', get_cost_with_summary: 'region',
   get_aws_budgets_status: 'region', get_finops_idle_signals: 'region',
   generate_terraform_hcl: 'region', generate_terraform_from_request: 'aws_region',

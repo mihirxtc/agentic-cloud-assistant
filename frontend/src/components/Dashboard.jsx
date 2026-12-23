@@ -16,6 +16,7 @@ const CostPanel           = lazy(() => import('./panels/CostPanel'))
 const TerraformPanel      = lazy(() => import('./panels/TerraformPanel'))
 const SecurityAgentPanel  = lazy(() => import('./panels/SecurityAgentPanel'))
 const KnowledgeBasePanel  = lazy(() => import('./panels/KnowledgeBasePanel'))
+const PostureTrendsPanel  = lazy(() => import('./panels/PostureTrendsPanel'))
 
 function PanelFallback() {
   return (
@@ -40,6 +41,7 @@ export default function Dashboard({ onOpenSettings, onOpenUsers }) {
   const [prefill,         setPrefill]         = useState(null)
   const [securityScore,   setSecurityScore]   = useState(null)
   const [lastRefresh,     setLastRefresh]     = useState(null)
+  const [trendRefresh,    setTrendRefresh]    = useState(0)
 
   const infraLoadingRef = useRef(false)
 
@@ -50,6 +52,7 @@ export default function Dashboard({ onOpenSettings, onOpenUsers }) {
     try {
       setInfra(await callTool('full_aws_scan', { region: keys.region || 'us-east-1' }))
       setLastRefresh(new Date())
+      setTrendRefresh((n) => n + 1)
     } catch (error) { setInfra(null); toast.error(error.message) } finally {
       setInfraLoading(false)
       infraLoadingRef.current = false
@@ -72,6 +75,7 @@ export default function Dashboard({ onOpenSettings, onOpenUsers }) {
       })
       setSecurity(d)
       setSecurityScore(computeHealthScore(d))
+      setTrendRefresh((n) => n + 1)
     } catch (error) { setSecurity(null); setSecurityScore(null); toast.error(error.message) } finally { setSecurityLoading(false) }
   }, [keys.model, keys.region])
 
@@ -225,6 +229,13 @@ export default function Dashboard({ onOpenSettings, onOpenUsers }) {
         />
         </Suspense>
         </fieldset>
+        <Suspense fallback={<PanelFallback />}>
+        <PostureTrendsPanel
+          awsIdentity={awsIdentity}
+          currentRegion={keys.region || 'us-east-1'}
+          refreshSignal={trendRefresh}
+        />
+        </Suspense>
         <JobsPanel />
         <ExecutionHistoryPanel />
         <Suspense fallback={<PanelFallback />}>

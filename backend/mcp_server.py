@@ -883,6 +883,44 @@ def get_compliance_mapping(framework: str = "") -> dict:
 
 
 @mcp.tool()
+def get_posture_trends(
+    account_id: str = "",
+    region: str = "",
+    days: int = 30,
+    limit: int = 200,
+) -> dict:
+    """Return aggregated multi-region and multi-account posture trends from persisted scan snapshots."""
+    from services.posture_trends import build_posture_trends
+    return build_posture_trends(
+        get_execution_store(),
+        account_id=account_id,
+        region=region,
+        days=days,
+        limit=limit,
+    )
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def scan_multi_region_posture(
+    regions: list,
+    region: str = "",
+    expected_account_id: str = "",
+) -> dict:
+    """Run read-only security posture scans across multiple AWS regions for the verified account."""
+    from services.posture_trends import run_multi_region_scan
+    connection = get_connection()
+    target_account = (expected_account_id or connection.account_id or "").strip()
+    return run_multi_region_scan(
+        regions,
+        account_id=target_account,
+        store=get_execution_store(),
+        progress_cb=progress,
+    )
+
+
+@mcp.tool()
 def list_remediation_playbooks(rule: str = "") -> dict:
     """List deterministic, policy-compliant remediation playbooks (no LLM syntax generation)."""
     playbooks = list_playbooks(rule=rule)
