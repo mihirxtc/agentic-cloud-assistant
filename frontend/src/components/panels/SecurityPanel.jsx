@@ -1,6 +1,12 @@
 import { useState, useMemo, Fragment } from 'react'
 import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer } from 'recharts'
 import { CHART_COLORS } from '../../utils/constants'
+import {
+  complianceFrameworksView,
+  complianceStatusBadge,
+  filterFindingsByFramework,
+  findingComplianceBadges,
+} from '../../utils/compliance'
 import { buildExpiryTimestamp } from '../../api/findings'
 import DarkTooltip from '../ui/DarkTooltip'
 
@@ -12,6 +18,9 @@ const DIRECT_FIX_RULES = new Set(['SSH_PORT_OPEN', 'RDP_PORT_OPEN', 'UNRESTRICTE
 const PLAYBOOK_FIX_MAP = {
   S3_BUCKET_PUBLIC: { id: 's3_harden_bucket', label: 'Review S3 Hardening Playbook' },
   DEFAULT_VPC_IN_USE: { id: 'vpc_create_private_network', label: 'Review Private VPC Playbook' },
+  KMS_KEY_ROTATION_DISABLED: { id: 'kms_enable_key_rotation', label: 'Review Enable KMS Rotation' },
+  EBS_VOLUME_UNENCRYPTED: { id: 'ebs_enable_default_encryption', label: 'Review Enable EBS Default Encryption' },
+  RDS_INSTANCE_PUBLIC: { id: 'rds_create_private_network', label: 'Review Private RDS Network Playbook' },
 }
 
 const EXPIRY_OPTIONS = [
@@ -26,8 +35,12 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
   const [open, setOpen] = useState(null)
   const [directFixStatus, setDirectFixStatus] = useState({})
   const [showSuppressed, setShowSuppressed] = useState(false)
+  const [frameworkFilter, setFrameworkFilter] = useState('')
+  const [expandedFramework, setExpandedFramework] = useState('')
   const [stateForm, setStateForm] = useState(null) // { findingId, mode: 'acknowledged'|'suppressed', reason, expiryDays }
   const [stateSaving, setStateSaving] = useState({})
+
+  const complianceFrameworks = useMemo(() => complianceFrameworksView(data), [data])
 
   const { counts, suppressedCount, activeCount } = useMemo(() => {
     if (!data) return { counts: null, suppressedCount: 0, activeCount: 0 }
@@ -95,15 +108,16 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
 
   const sorted = useMemo(() => {
     if (!data) return []
-    const visible = showSuppressed
+    const baseVisible = showSuppressed
       ? (data.findings || [])
       : (data.findings || []).filter((f) => f.lifecycle_state !== 'suppressed')
+    const visible = filterFindingsByFramework(baseVisible, frameworkFilter)
     return [...visible].sort((a, b) => {
       const suppDiff = Number(a.lifecycle_state === 'suppressed') - Number(b.lifecycle_state === 'suppressed')
       if (suppDiff !== 0) return suppDiff
       return ['HIGH', 'MEDIUM', 'LOW'].indexOf(a.severity) - ['HIGH', 'MEDIUM', 'LOW'].indexOf(b.severity)
     })
-  }, [data, showSuppressed])
+  }, [data, showSuppressed, frameworkFilter])
 
   return (
     <section className="aca-panel" style={{ gridColumn: 'span 7' }}>
@@ -161,6 +175,104 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
             </div>
 
             <ScanCoverage data={data} />
+            {complianceFrameworks.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: `repeat(${complianceFrameworks.length}, 1fr)`, gap: 10 }}>
+                  {complianceFrameworks.map((fw) => {
+                    const isFiltered = frameworkFilter === fw.frameworkId
+                    const isExpanded = expandedFramework === fw.frameworkId
+                    return (
+                      <div
+                        key={fw.frameworkId}
+                        className="aca-tile"
+                        style={{
+                          padding: '10px 12px',
+                          borderColor: isFiltered ? 'var(--accent)' : undefined,
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 6,
+                        }}
+                      >
+                        <div className="aca-row" style={{ justifyContent: 'space-between', gap: 6 }}>
+                          <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>
+                            {fw.shortName}
+                          </span>
+                          <span className="mono" style={{
+                            fontSize: 13,
+                            color: fw.passRatePct === null
+                              ? 'var(--text-muted)'
+                              : fw.passRatePct >= 80
+                                ? 'var(--success)'
+                                : fw.passRatePct >= 50
+                                  ? 'var(--warning)'
+                                  : 'var(--error)',
+                          }}>
+                            {fw.passRatePct === null ? 'n/a' : `${fw.passRatePct}%`}
+                          </span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                          {fw.passed} pass · {fw.failed} fail · {fw.unknown} unk · {fw.notApplicable} n/a
+                        </div>
+                        <div className="aca-row" style={{ gap: 6 }}>
+                          <button
+                            type="button"
+                            className="aca-btn-ghost small"
+                            style={{ fontSize: 10, padding: '2px 6px' }}
+                            onClick={() => setFrameworkFilter(isFiltered ? '' : fw.frameworkId)}
+                          >
+                            {isFiltered ? 'Clear filter' : 'Filter findings'}
+                          </button>
+                          <button
+                            type="button"
+                            className="aca-btn-ghost small"
+                            style={{ fontSize: 10, padding: '2px 6px' }}
+                            onClick={() => setExpandedFramework(isExpanded ? '' : fw.frameworkId)}
+                          >
+                            {isExpanded ? 'Hide controls' : `Controls (${fw.totalControls})`}
+                          </button>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
+                {expandedFramework && (() => {
+                  const selected = complianceFrameworks.find((fw) => fw.frameworkId === expandedFramework)
+                  if (!selected) return null
+                  return (
+                    <div className="aca-summary" style={{ margin: 0, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{selected.scopeNote}</div>
+                      {selected.controls.map((ctrl) => {
+                        const badge = complianceStatusBadge(ctrl.status)
+                        return (
+                          <div
+                            key={ctrl.control_id}
+                            className="aca-row"
+                            style={{ justifyContent: 'space-between', gap: 8, fontSize: 12 }}
+                          >
+                            <div className="aca-row" style={{ gap: 8, minWidth: 0, flex: 1 }}>
+                              <span className={'aca-badge ' + badge.cls} style={{ fontSize: 9 }}>
+                                {badge.label}
+                              </span>
+                              <span className="mono" style={{ color: 'var(--text-primary)', fontSize: 11 }}>
+                                {ctrl.control_id}
+                              </span>
+                              <span style={{ color: 'var(--text-secondary)', fontSize: 11 }}>
+                                {ctrl.title}
+                              </span>
+                            </div>
+                            <span className="mono" style={{ fontSize: 10, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
+                              {ctrl.active_finding_count > 0
+                                ? `${ctrl.active_finding_count} finding(s)`
+                                : `${ctrl.evaluated_resources} checked`}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )
+                })()}
+              </div>
+            )}
             {proposal && <ActionReview key={proposal.execution_id} proposal={proposal} onComplete={() => { setProposal(null); onScan() }} onClose={() => setProposal(null)} />}
             <div className="aca-summary">{data.llm_summary}</div>
 
@@ -172,6 +284,7 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
                 const isAcknowledged = lifecycle === 'acknowledged'
                 const editingThis = stateForm?.findingId === f.finding_id
                 const saving = Boolean(stateSaving[f.finding_id])
+                const complianceBadges = findingComplianceBadges(f)
 
                 return (
                   <div
@@ -225,6 +338,23 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
                           <dt>Finding ID</dt><dd className="mono">{f.finding_id}</dd>
                           <dt>Resource</dt><dd>{f.resource_type}</dd>
                           <dt>Rule</dt><dd>{f.rule}</dd>
+                          {complianceBadges.length > 0 && (
+                            <>
+                              <dt>Compliance</dt>
+                              <dd style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                                {complianceBadges.map((b) => (
+                                  <span
+                                    key={b.key}
+                                    className="aca-badge low"
+                                    title={b.title}
+                                    style={{ fontSize: 10 }}
+                                  >
+                                    {b.label}
+                                  </span>
+                                ))}
+                              </dd>
+                            </>
+                          )}
                           {Object.entries(f.metadata || {}).map(([k, v]) => (
                             <Fragment key={k}><dt>{k}</dt><dd>{Array.isArray(v) ? v.join(', ') : String(v)}</dd></Fragment>
                           ))}

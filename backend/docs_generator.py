@@ -41,6 +41,7 @@ _TOOL_GROUPS: dict[str, str] = {
     "scan_eks_clusters":                  "AWS Scanning",
     "analyse_security_findings":          "Security",
     "run_security_analysis_with_summary": "Security",
+    "get_compliance_mapping":             "Security",
     "list_finding_states":                "Security",
     "set_finding_state":                  "Security",
     "estimate_costs":                     "Cost",

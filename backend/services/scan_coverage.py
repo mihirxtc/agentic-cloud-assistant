@@ -64,9 +64,11 @@ def assessment(scan, finding_states=None):
                 for item in usable["security_groups"]["security_groups"]
             ],
         }
+    from services.compliance import compliance_summary, controls_for_rule
     findings = run_security_analysis(usable)
     states_map = finding_states if isinstance(finding_states, dict) else {}
     for finding in findings:
+        finding["compliance"] = controls_for_rule(finding.get("rule", ""))
         if scan.get("scan_id"):
             finding["scan_id"] = scan["scan_id"]
             finding["aws_identity"] = scan.get("aws_identity")
@@ -90,6 +92,7 @@ def assessment(scan, finding_states=None):
 
     from services.health_score import health_score
     score = health_score(coverage, findings)
+    compliance = compliance_summary(coverage, findings)
     counts = {level: sum(f["severity"] == level for f in findings) for level in ("HIGH", "MEDIUM", "LOW")}
     active_findings = [f for f in findings if f["lifecycle_state"] != "suppressed"]
     active_counts = {level: sum(f["severity"] == level for f in active_findings) for level in ("HIGH", "MEDIUM", "LOW")}
@@ -114,6 +117,7 @@ def assessment(scan, finding_states=None):
         "severity_counts": counts,
         "active_severity_counts": active_counts,
         "health_score": score,
+        "compliance": compliance,
         "errors": errors,
         "scan_id": scan.get("scan_id"),
         "aws_identity": scan.get("aws_identity"),

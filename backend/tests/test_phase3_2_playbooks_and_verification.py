@@ -88,7 +88,7 @@ def phase32_env(tmp_path, monkeypatch):
 
 def test_playbook_catalog_and_deterministic_hcl_pass_runner_policy():
     all_pb = playbooks.list_playbooks(policy={"admin_cidrs": ["203.0.113.10/32"]})
-    assert len(all_pb) == 5
+    assert len(all_pb) == 8
     assert all(pb["server_admin_cidrs_configured"] is True for pb in all_pb)
 
     s3_pb = playbooks.list_playbooks(rule="S3_BUCKET_PUBLIC", policy={})

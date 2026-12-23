@@ -14,7 +14,10 @@ from pathlib import Path
 import re
 from typing import Any
 
+from services.compliance import compliance_summary, controls_for_rule
+from services.health_score import RULE_WEIGHTS
 from services.logging_config import redact_text
+from services.scan_coverage import SERVICE_ITEMS
 from services.storage import get_execution_store
 
 REPORT_SCHEMA = "aca-evidence-report-v1"
@@ -154,21 +157,29 @@ def _scan_timestamp(record: dict[str, Any]) -> str | None:
     return _iso_utc(identity.get("verified_at"))
 
 
-def _coverage_statement(status: str, findings_count: int | None) -> str:
+def _coverage_statement(
+    status: str,
+    findings_count: int | None,
+    *,
+    service_count: int | None = None,
+    rule_count: int | None = None,
+) -> str:
+    svc_n = service_count if isinstance(service_count, int) and service_count > 0 else len(SERVICE_ITEMS)
+    rule_n = rule_count if isinstance(rule_count, int) and rule_count > 0 else len(RULE_WEIGHTS)
     if status == "complete":
         if findings_count == 0:
             return (
-                "Complete within built-in scope: all 5 AWS services and 7 built-in check "
+                f"Complete within built-in scope: all {svc_n} AWS services and {rule_n} built-in check "
                 "families were inspected with 0 confirmed findings. This limited check set "
                 "does not establish that the entire AWS account is secure."
             )
         if findings_count is None:
             return (
-                "Complete within built-in scope: all 5 AWS services and 7 built-in check "
+                f"Complete within built-in scope: all {svc_n} AWS services and {rule_n} built-in check "
                 "families were inspected. Confirmed findings were not stored on this legacy scan record."
             )
         return (
-            f"Complete within built-in scope: all 5 AWS services and 7 built-in check "
+            f"Complete within built-in scope: all {svc_n} AWS services and {rule_n} built-in check "
             f"families were inspected ({findings_count} confirmed finding(s))."
         )
     if status == "partial":
@@ -264,6 +275,8 @@ def _summarize_scan(record: dict[str, Any] | None) -> dict[str, Any] | None:
                 "title": redact_sensitive_text(item.get("title") or ""),
                 "resource_type": item.get("resource_type"),
                 "resource_id": redact_sensitive_text(item.get("resource_id") or ""),
+                "lifecycle_state": item.get("lifecycle_state") or "active",
+                "compliance": controls_for_rule(str(item.get("rule") or "")),
                 "metadata": safe_meta,
             })
 
@@ -300,12 +313,19 @@ def _summarize_scan(record: dict[str, Any] | None) -> dict[str, Any] | None:
             ),
         }
 
+    compliance = compliance_summary(coverage, findings) if has_findings else None
+
     return {
         "scan_id": record.get("scan_id"),
         "recorded_at": _scan_timestamp(record),
         "aws_identity": _public_identity(record.get("aws_identity")),
         "coverage_status": cov_status,
-        "coverage_statement": _coverage_statement(cov_status, len(findings) if has_findings else None),
+        "coverage_statement": _coverage_statement(
+            cov_status,
+            len(findings) if has_findings else None,
+            service_count=len(services_summary) or None,
+            rule_count=len(rules_summary) or None,
+        ),
         "services": services_summary,
         "rules": rules_summary,
         "unknown_areas": unknown_areas,
@@ -314,6 +334,7 @@ def _summarize_scan(record: dict[str, Any] | None) -> dict[str, Any] | None:
         "total_findings": len(findings) if has_findings else None,
         "severity_counts": severity_counts,
         "check_score": check_score,
+        "compliance": compliance,
     }
 
 
@@ -440,7 +461,7 @@ def _summarize_action(
         "approval_digest": entry.get("approval_digest"),
         "runner_contract": entry.get("runner_contract"),
         "source_execution_id": entry.get("source_execution_id"),
-        "target_resource": redact_sensitive_text(entry.get("sg_id") or "") or None,
+        "target_resource": redact_sensitive_text(entry.get("sg_id") or entry.get("key_id") or entry.get("resource_id") or "") or None,
         "target_port": entry.get("port"),
         "created_at": _iso_utc(entry.get("timestamp")),
         "approved_at": _iso_utc(entry.get("approved_at")),
@@ -817,7 +838,25 @@ def _render_scan_markdown(title: str, scan: dict[str, Any] | None) -> list[str]:
     else:
         lines.append("### Unknown / Uninspected Areas")
         lines.append("")
-        lines.append("None within the 5 inspected AWS services and 7 built-in check families.")
+        svc_n = len(scan["services"]) or len(SERVICE_ITEMS)
+        rule_n = len(scan["rules"]) or len(RULE_WEIGHTS)
+        lines.append(f"None within the {svc_n} inspected AWS services and {rule_n} built-in check families.")
+        lines.append("")
+
+    comp = scan.get("compliance")
+    if isinstance(comp, dict) and isinstance(comp.get("frameworks"), dict):
+        lines.extend([
+            "### Compliance Control Rollup (Built-in Check Subset)",
+            "",
+            "| Framework | Passed | Failed | Unknown | N/A | Pass Rate |",
+            "| --- | --- | --- | --- | --- | --- |",
+        ])
+        for fw in comp["frameworks"].values():
+            rate = f"{fw['pass_rate_pct']}%" if isinstance(fw.get("pass_rate_pct"), int) else "n/a"
+            lines.append(
+                f"| `{fw['short_name']}` | {fw['passed']} | {fw['failed']} | "
+                f"{fw['unknown']} | {fw['not_applicable']} | {rate} |"
+            )
         lines.append("")
 
     lines.append("### Confirmed Findings")
