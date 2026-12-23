@@ -68,6 +68,7 @@ TOOL_MIN_ROLE: dict[str, str] = {
     "scan_sg_usage_tool": "viewer",
     "analyse_security_findings": "viewer",
     "run_security_analysis_with_summary": "viewer",
+    "get_compliance_mapping": "viewer",
     "list_finding_states": "viewer",
     "estimate_costs": "viewer",
     "get_aws_budgets_status": "viewer",

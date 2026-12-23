@@ -10,6 +10,7 @@ from services.storage import get_execution_store
 from services.security_analyzer import port_exposed
 
 claimed_action = ContextVar('aca_claimed_action', default=None)
+DIRECT_ACTION_TYPES = ('sg_revoke', 'sg_restrict', 'kms_enable_rotation', 'ebs_default_encryption')
 
 
 def fingerprint(value):
@@ -49,6 +50,9 @@ def seal(entry):
                                                'permissions', 'sg_id', 'port', 'aws_identity', 'plan_output', 'runner_contract')}
     if entry.get('action_type') == 'sg_restrict' or entry.get('authorize_permissions') is not None:
         content['authorize_permissions'] = entry.get('authorize_permissions')
+    if entry.get('action_type') == 'kms_enable_rotation':
+        content['key_id'] = entry.get('key_id')
+        content['key_arn'] = entry.get('key_arn')
     return fingerprint(content)
 
 
@@ -85,7 +89,7 @@ def _prepare(entry, result):
     if result.get('success'):
         try:
             updated = {**entry, **updates}
-            if entry['action_type'] not in ('sg_revoke', 'sg_restrict'):
+            if entry['action_type'] not in DIRECT_ACTION_TYPES:
                 updated['manifest'] = manifest(updated)
             updated['approval_digest'] = seal(updated)
             updates.update(manifest=updated.get('manifest'), approval_digest=updated['approval_digest'], status='awaiting_approval')
@@ -278,6 +282,144 @@ def propose_ingress_restrict(
         return _prepare(entry, {'success': False, 'error': 'Ingress inspection failed or no matching public rule remains; rescan before retrying'})
 
 
+def _inspect_kms_rotation_target(key_id):
+    client = get_connection().client('kms', region_name=get_connection().region)
+    meta = client.describe_key(KeyId=key_id).get('KeyMetadata') or {}
+    resolved_id = str(meta.get('KeyId') or '')
+    resolved_arn = str(meta.get('Arn') or '')
+    if not resolved_id or not resolved_arn:
+        raise ValueError('KMS key was not found')
+    if meta.get('KeyManager') != 'CUSTOMER':
+        raise ValueError('Automatic rotation can only be changed on customer-managed KMS keys')
+    if meta.get('KeyState') != 'Enabled':
+        raise ValueError('KMS key must be in Enabled state before enabling rotation')
+    if meta.get('KeySpec', 'SYMMETRIC_DEFAULT') != 'SYMMETRIC_DEFAULT' or meta.get('Origin', 'AWS_KMS') != 'AWS_KMS':
+        raise ValueError('Automatic key rotation is supported only for symmetric AWS_KMS customer-managed keys')
+    rot = client.get_key_rotation_status(KeyId=resolved_id)
+    if rot.get('KeyRotationEnabled') is True:
+        raise ValueError('Automatic key rotation is already enabled on this KMS key')
+    return {'key_id': resolved_id, 'key_arn': resolved_arn, 'key_rotation_enabled': False}
+
+
+def propose_kms_key_rotation(
+    key_id,
+    scan_id,
+    idempotency_key='',
+    *,
+    finding_id='',
+    resource_id='',
+    resource_type='',
+    rule='',
+    playbook_id='kms_enable_key_rotation',
+):
+    require_scan_connection(scan_id, get_connection().region)
+    clean_key = str(key_id or '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9:_-]{8,128}', clean_key):
+        raise ValueError('Supply a valid KMS key ID')
+    extra = _target_fields(
+        finding_id=finding_id,
+        resource_id=resource_id or clean_key,
+        resource_type=resource_type or 'KMS_KEY',
+        rule=rule or 'KMS_KEY_ROTATION_DISABLED',
+        playbook_id=playbook_id,
+    )
+    entry, created = _begin(
+        'kms_enable_rotation',
+        'kms:' + fingerprint([_identity()['account_id'], _identity()['region'], clean_key]),
+        {'key_id': clean_key, 'scan_id': scan_id},
+        idempotency_key,
+        key_id=clean_key,
+        scan_id=scan_id,
+        description=f'Enable automatic annual key rotation on KMS key {clean_key}',
+        **extra,
+    )
+    if not created:
+        return action_view(entry)
+    try:
+        target = _inspect_kms_rotation_target(clean_key)
+        return _prepare(entry, {
+            'success': True,
+            'key_id': target['key_id'],
+            'key_arn': target['key_arn'],
+            'plan_output': json.dumps({
+                'action': 'EnableKeyRotation',
+                'key_id': target['key_id'],
+                'key_arn': target['key_arn'],
+                'region': _identity()['region'],
+                'effect': 'Enables automatic annual rotation for this symmetric customer-managed KMS key.',
+            }, indent=2),
+            'resources_to_add': 0,
+            'resources_to_change': 1,
+            'resources_to_destroy': 0,
+        })
+    except ValueError as error:
+        return _prepare(entry, {'success': False, 'error': str(error)})
+    except Exception:
+        return _prepare(entry, {'success': False, 'error': 'KMS key inspection failed; verify permissions and rescan before retrying'})
+
+
+def _inspect_ebs_default_encryption():
+    client = get_connection().client('ec2', region_name=get_connection().region)
+    response = client.get_ebs_encryption_by_default()
+    value = response.get('EbsEncryptionByDefault')
+    if not isinstance(value, bool):
+        raise ValueError('Could not determine regional EBS default encryption status')
+    return value
+
+
+def propose_ebs_default_encryption(
+    scan_id,
+    idempotency_key='',
+    *,
+    finding_id='',
+    resource_id='',
+    resource_type='',
+    rule='',
+    playbook_id='ebs_enable_default_encryption',
+):
+    require_scan_connection(scan_id, get_connection().region)
+    region = _identity()['region']
+    target_resource = str(resource_id or f'ebs-default:{region}').strip()
+    extra = _target_fields(
+        finding_id=finding_id,
+        resource_id=target_resource,
+        resource_type=resource_type or 'EBS_VOLUME',
+        rule=rule or 'EBS_VOLUME_UNENCRYPTED',
+        playbook_id=playbook_id,
+    )
+    entry, created = _begin(
+        'ebs_default_encryption',
+        'ebs_default:' + fingerprint([_identity()['account_id'], region]),
+        {'region': region, 'scan_id': scan_id},
+        idempotency_key,
+        scan_id=scan_id,
+        description=f'Enable regional EBS encryption by default in {region}',
+        **extra,
+    )
+    if not created:
+        return action_view(entry)
+    try:
+        already_enabled = _inspect_ebs_default_encryption()
+        if already_enabled:
+            raise ValueError(f'EBS encryption by default is already enabled in {region}')
+        return _prepare(entry, {
+            'success': True,
+            'plan_output': json.dumps({
+                'action': 'EnableEbsEncryptionByDefault',
+                'region': region,
+                'effect': 'All newly created EBS volumes and snapshot copies in this region will be encrypted by default.',
+                'caveat': 'Existing unencrypted EBS volumes remain unencrypted until migrated via encrypted snapshot copy.',
+            }, indent=2),
+            'resources_to_add': 0,
+            'resources_to_change': 1,
+            'resources_to_destroy': 0,
+        })
+    except ValueError as error:
+        return _prepare(entry, {'success': False, 'error': str(error)})
+    except Exception:
+        return _prepare(entry, {'success': False, 'error': 'Regional EBS default encryption inspection failed; verify permissions before retrying'})
+
+
 def propose_destroy(execution_id, idempotency_key=''):
     from services import execution_service as execution
     source = get_execution_store().get(execution_id)
@@ -338,6 +480,13 @@ def execute_claimed(entry):
         if entry['action_type'] in ('sg_revoke', 'sg_restrict'):
             if _permissions(entry['sg_id'], entry['port']) != entry['permissions']:
                 raise ValueError('Ingress rules changed since review; create a new proposal')
+        elif entry['action_type'] == 'kms_enable_rotation':
+            live = _inspect_kms_rotation_target(entry['key_id'])
+            if live['key_id'] != entry['key_id'] or live['key_arn'] != entry['key_arn']:
+                raise ValueError('KMS key identity changed since review; create a new proposal')
+        elif entry['action_type'] == 'ebs_default_encryption':
+            if _inspect_ebs_default_encryption():
+                raise ValueError('Regional EBS default encryption is already enabled; create a new proposal')
         elif manifest(entry) != entry['manifest']:
             raise ValueError('Saved plan or configuration changed; create a new proposal')
     except Exception as error:
@@ -360,6 +509,25 @@ def execute_claimed(entry):
                 'success': True,
                 'apply_output': 'Reviewed public ingress revoked and restricted to approved admin CIDRs',
                 'resources_applied': [entry['sg_id']],
+            }
+        elif entry['action_type'] == 'kms_enable_rotation':
+            client = get_connection().client('kms', region_name=get_connection().region)
+            progress('Enabling automatic KMS key rotation', execution_id)
+            client.enable_key_rotation(KeyId=entry['key_id'])
+            result = {
+                'success': True,
+                'apply_output': f"Automatic annual rotation enabled on KMS key {entry['key_id']}",
+                'resources_applied': [entry['key_id']],
+            }
+        elif entry['action_type'] == 'ebs_default_encryption':
+            client = get_connection().client('ec2', region_name=get_connection().region)
+            progress('Enabling regional EBS encryption by default', execution_id)
+            client.enable_ebs_encryption_by_default()
+            region = get_connection().region
+            result = {
+                'success': True,
+                'apply_output': f'Regional EBS encryption by default enabled in {region}',
+                'resources_applied': [f'ebs-default:{region}'],
             }
         else:
             progress('Applying reviewed Terraform plan', execution_id)

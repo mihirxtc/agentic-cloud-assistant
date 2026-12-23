@@ -25,6 +25,19 @@ def inspect_action(execution_id):
                             reviewed_permissions=entry['permissions'],
                             **extra_evidence,
                             message='Inspect these permissions and stop the original worker before offline recovery. An absent rule alone cannot establish the original call has terminated; the lock is retained.')
+        elif entry.get('action_type') == 'kms_enable_rotation':
+            rot = connection.client('kms', region_name=connection.region).get_key_rotation_status(KeyId=entry['key_id'])
+            evidence.update(
+                key_id=entry['key_id'],
+                key_rotation_enabled=bool(rot.get('KeyRotationEnabled')),
+                message='Inspect current KMS rotation state and stop the original worker before offline recovery; the lock is retained.',
+            )
+        elif entry.get('action_type') == 'ebs_default_encryption':
+            status = connection.client('ec2', region_name=connection.region).get_ebs_encryption_by_default()
+            evidence.update(
+                ebs_encryption_by_default=bool(status.get('EbsEncryptionByDefault')),
+                message='Inspect current regional EBS default encryption state and stop the original worker before offline recovery; the lock is retained.',
+            )
         else:
             from services import runner_client
             outcome = runner_client.operation('outcome', entry['workspace_id'], aws_identity=entry['aws_identity'], plan_file=entry['plan_file'])

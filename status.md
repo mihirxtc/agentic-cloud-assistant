@@ -1,6 +1,27 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **15 December 2026** (UTC).
+Updated: **23 December 2026** (UTC).
+
+## Compliance Framework Mapping (CIS AWS v3.0 / SOC 2) & Additional Remediation Playbooks (Phase 5.2) — 23 December 2026
+
+Implemented Phase 5.2 on branch `phase-5-2-compliance-and-playbooks` (from `main` `0d10b9c`), mapping all 20 built-in deterministic rules to CIS AWS Foundations Benchmark v3.0 and SOC 2 Trust Services Criteria and adding 3 policy-validated remediation playbooks (8 total):
+
+- **Compliance mapping & fail-closed rollups (`backend/services/compliance.py`, `backend/services/scan_coverage.py`, `backend/services/evidence_report.py`, `backend/mcp_server.py`, `backend/services/rbac.py`, `backend/docs_generator.py`):**
+  - Mapped all 20 rules in `RULE_WEIGHTS` to `CIS_AWS_3_0` (17 controls across IAM, Storage, Logging, Networking) and `SOC2` (`CC6.1`, `CC6.2`, `CC6.6`, `CC6.7`, `CC7.1`, `CC7.2`; `LAMBDA_RUNTIME_DEPRECATED` mapped honestly to `SOC2 CC7.1` without fabricating a CIS AWS v3.0 ID).
+  - Enforced strict coverage semantics in `compliance_summary()`: controls with incomplete/failed mapped rules report `unknown`, controls with 0 evaluated resources report `not_applicable`, and framework `pass_rate_pct` is `None` whenever any control is `unknown` or no controls are applicable. Suppressed findings are excluded from failing status while preserved in `suppressed_finding_count`.
+  - Attached per-finding `compliance` control badges and top-level `compliance` rollups in `scan_coverage.assessment()` and `evidence_report.py` (JSON + Markdown table), and updated `evidence_report.py` coverage statements to reflect actual inspected service/rule counts (11 services / 20 rules) dynamically.
+  - Added read-only MCP tool `get_compliance_mapping(framework="")` (`viewer` role in `TOOL_MIN_ROLE`, `"Security"` Swagger group).
+- **Three new deterministic remediation playbooks (`backend/runner/policy.py`, `backend/services/action_service.py`, `backend/services/reconciliation.py`, `backend/services/remediation_playbooks.py`, `backend/mcp_server.py`):**
+  - `kms_enable_key_rotation` (`direct_api` / `kms_enable_rotation`): validates enabled customer-managed symmetric `AWS_KMS` keys, seals `key_id` + `key_arn` into `approval_digest`, locks `kms:<hash>`, performs live drift check before `kms:EnableKeyRotation`, supports `reconciliation.inspect_action` + `verify_remediation`, and auto-selected in `agent_run`.
+  - `ebs_enable_default_encryption` (`direct_api` / `ebs_default_encryption`): inspects `ec2:GetEbsEncryptionByDefault`, locks `ebs_default:<hash>`, checks drift before `ec2:EnableEbsEncryptionByDefault`, supports `reconciliation.inspect_action` + `verify_remediation` (with explicit caveat that existing unencrypted volumes still require snapshot migration).
+  - `rds_create_private_network` (`terraform` / `terraform_apply`): added `aws_db_subnet_group` to `runner/policy.py` (taggable with `ACAWorkspace`, requiring >=2 owned/authorized private subnets) and renders a private RFC1918 VPC, two private subnets (`map_public_ip_on_launch = false`), `aws_db_subnet_group`, and private-CIDR DB security group (rejecting admin ports 22/3389).
+- **Frontend compliance UI & playbook buttons (`frontend/src/utils/compliance.js`, `frontend/src/api/findings.js`, `frontend/src/components/panels/SecurityPanel.jsx`):**
+  - Added CIS AWS v3.0 / SOC 2 rollup tiles with framework finding filter and expandable per-control breakdown, finding compliance control badges, local compliance recomputation in `applyFindingStateToAssessment`, and deterministic playbook review buttons for `KMS_KEY_ROTATION_DISABLED`, `EBS_VOLUME_UNENCRYPTED`, and `RDS_INSTANCE_PUBLIC`.
+- **Verification (23 December 2026 — bare Python 3.14 stdlib host without `.venv` / Node):**
+  - `python3 -m compileall -q` across all backend modules & tests passed (0 errors); `git diff --check` passed.
+  - Pure-stdlib verification harness passed: `test_security_analyzer` (**28/28**), all 20-rule compliance mappings & complete/partial/not_applicable/suppressed rollups, SQLite `ExecutionStore` + `evidence_report` JSON/Markdown, KMS & EBS `action_service` propose/approve/execute/drift/uncertain reconciliation, and `rds_create_private_network` HCL + `runner/policy.py` plan validation.
+  - `scripts/tests`: 11/14 launcher/tar tests passed under bare Python 3.14 (3 `ConfigurationTests` require `python-dotenv` in `.venv`).
+  - **Pending full verification (requires `.venv` + Node 22 or GitHub Actions CI):** `cd backend && ../.venv/bin/python -m pytest -q` (including new `tests/test_phase5_2_compliance_and_playbooks.py`) and `cd frontend && npm run lint && npm test && npm run build` (including new `tests/compliance.test.js`).
 
 ## Extended AWS Scanners: KMS, Lambda, EKS, Aurora & CloudTrail Event Selectors (Phase 5.1) — 15 December 2026
 

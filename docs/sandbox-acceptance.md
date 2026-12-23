@@ -62,6 +62,7 @@ credentials in `backend/.env`:
         "ec2:DescribeVpcs",
         "ec2:DescribeSubnets",
         "ec2:DescribeVolumes",
+        "ec2:GetEbsEncryptionByDefault",
         "s3:ListAllMyBuckets",
         "s3:GetBucketPublicAccessBlock",
         "s3:GetBucketAcl",

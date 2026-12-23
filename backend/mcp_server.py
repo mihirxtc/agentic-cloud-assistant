@@ -98,8 +98,10 @@ from services.storage import get_execution_store
 from services.action_service import (
     decide,
     propose_destroy,
+    propose_ebs_default_encryption,
     propose_ingress,
     propose_ingress_restrict,
+    propose_kms_key_rotation,
     propose_terraform,
 )
 from services.remediation_playbooks import (
@@ -786,6 +788,22 @@ async def agent_run(
                 "playbook_id": pid,
                 "summary": "Review the exact protocols, ranges and public sources below before approving.",
             }
+        if pid == "kms_enable_key_rotation":
+            proposal = propose_kms_key_rotation(
+                auto_playbook["resource_id"],
+                scan_data["scan_id"],
+                finding_id=issue["finding_id"],
+                resource_id=issue["resource_id"],
+                resource_type=issue["resource_type"],
+                rule=issue["rule"],
+                playbook_id=pid,
+            )
+            return {
+                **proposal,
+                "issue": issue,
+                "playbook_id": pid,
+                "summary": "Review the KMS key rotation proposal below before approving.",
+            }
         rendered = render_playbook(
             pid,
             resource_id=auto_playbook["resource_id"],
@@ -858,6 +876,13 @@ async def agent_run(
 
 
 @mcp.tool()
+def get_compliance_mapping(framework: str = "") -> dict:
+    """Return the deterministic compliance control catalog (CIS AWS v3.0 / SOC 2) for all 20 built-in rules."""
+    from services.compliance import get_compliance_catalog
+    return get_compliance_catalog(framework=framework)
+
+
+@mcp.tool()
 def list_remediation_playbooks(rule: str = "") -> dict:
     """List deterministic, policy-compliant remediation playbooks (no LLM syntax generation)."""
     playbooks = list_playbooks(rule=rule)
@@ -923,6 +948,35 @@ async def propose_remediation_playbook(
             rendered["parameters"]["port"],
             scan_id,
             rendered["parameters"]["admin_cidrs"],
+            idempotency_key,
+            finding_id=finding_id,
+            resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    if rendered["action_type"] == "kms_enable_rotation":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct KMS key rotation remediation")
+        proposal = propose_kms_key_rotation(
+            rendered["parameters"]["key_id"],
+            scan_id,
+            idempotency_key,
+            finding_id=finding_id,
+            resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    if rendered["action_type"] == "ebs_default_encryption":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct regional EBS default encryption remediation")
+        proposal = propose_ebs_default_encryption(
+            scan_id,
             idempotency_key,
             finding_id=finding_id,
             resource_id=resolved_resource,

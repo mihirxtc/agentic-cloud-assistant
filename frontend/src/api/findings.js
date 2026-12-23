@@ -92,9 +92,62 @@ export function applyFindingStateToAssessment(assessment, findingId, updatedReco
   const acknowledgedCount = findings.filter((f) => f.lifecycle_state === 'acknowledged').length
   const activeCounts = { HIGH: 0, MEDIUM: 0, LOW: 0 }
   for (const f of active) activeCounts[f.severity] = (activeCounts[f.severity] || 0) + 1
+
+  let compliance = assessment.compliance
+  if (compliance?.frameworks && typeof compliance.frameworks === 'object') {
+    const activeByRule = {}
+    const suppressedByRule = {}
+    for (const f of findings) {
+      if (f.lifecycle_state === 'suppressed') {
+        suppressedByRule[f.rule] = [...(suppressedByRule[f.rule] || []), f.finding_id]
+      } else {
+        activeByRule[f.rule] = [...(activeByRule[f.rule] || []), f.finding_id]
+      }
+    }
+    const nextFrameworks = {}
+    for (const [fwId, fw] of Object.entries(compliance.frameworks)) {
+      if (!fw || !Array.isArray(fw.controls)) {
+        nextFrameworks[fwId] = fw
+        continue
+      }
+      const counts = { pass: 0, fail: 0, unknown: 0, not_applicable: 0 }
+      const nextControls = fw.controls.map((ctrl) => {
+        const rules = Array.isArray(ctrl.rules) ? ctrl.rules : []
+        const activeIds = rules.flatMap((r) => activeByRule[r] || []).filter(Boolean).sort()
+        const suppressedIds = rules.flatMap((r) => suppressedByRule[r] || []).filter(Boolean)
+        const unknownRules = Array.isArray(ctrl.unknown_rules) ? ctrl.unknown_rules : []
+        const evaluated = Number.isFinite(ctrl.evaluated_resources) ? ctrl.evaluated_resources : 0
+        let status = 'pass'
+        if (activeIds.length > 0) status = 'fail'
+        else if (unknownRules.length > 0) status = 'unknown'
+        else if (evaluated === 0) status = 'not_applicable'
+        counts[status] += 1
+        return {
+          ...ctrl,
+          status,
+          active_finding_count: activeIds.length,
+          active_finding_ids: activeIds,
+          suppressed_finding_count: suppressedIds.length,
+        }
+      })
+      const applicable = counts.pass + counts.fail
+      nextFrameworks[fwId] = {
+        ...fw,
+        passed: counts.pass,
+        failed: counts.fail,
+        unknown: counts.unknown,
+        not_applicable: counts.not_applicable,
+        pass_rate_pct: counts.unknown === 0 && applicable > 0 ? Math.round((counts.pass / applicable) * 100) : null,
+        controls: nextControls,
+      }
+    }
+    compliance = { ...compliance, frameworks: nextFrameworks }
+  }
+
   return {
     ...assessment,
     findings,
+    compliance,
     active_findings_count: active.length,
     suppressed_findings_count: suppressedCount,
     acknowledged_findings_count: acknowledgedCount,

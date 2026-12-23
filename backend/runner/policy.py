@@ -17,14 +17,15 @@ FIELDS = {
     'aws_s3_bucket_server_side_encryption_configuration': {'bucket', 'rule'},
     'aws_vpc': {'cidr_block', 'enable_dns_support', 'enable_dns_hostnames', 'tags'},
     'aws_subnet': {'vpc_id', 'cidr_block', 'availability_zone', 'map_public_ip_on_launch', 'tags'},
+    'aws_db_subnet_group': {'name', 'description', 'subnet_ids', 'tags'},
     'aws_security_group': {'name', 'description', 'vpc_id', 'ingress', 'egress', 'tags'},
     'aws_instance': {'ami', 'instance_type', 'subnet_id', 'vpc_security_group_ids', 'key_name', 'associate_public_ip_address', 'root_block_device', 'metadata_options', 'tags'},
     'aws_key_pair': {'key_name', 'public_key', 'tags'},
     'tls_private_key': {'algorithm', 'rsa_bits'},
     'random_id': {'byte_length', 'prefix'},
 }
-TAGGABLE = {'aws_s3_bucket', 'aws_vpc', 'aws_subnet', 'aws_security_group', 'aws_instance', 'aws_key_pair'}
-TARGET_FIELDS = {'bucket': 'aws_s3_bucket', 'vpc_id': 'aws_vpc', 'subnet_id': 'aws_subnet',
+TAGGABLE = {'aws_s3_bucket', 'aws_vpc', 'aws_subnet', 'aws_db_subnet_group', 'aws_security_group', 'aws_instance', 'aws_key_pair'}
+TARGET_FIELDS = {'bucket': 'aws_s3_bucket', 'vpc_id': 'aws_vpc', 'subnet_id': 'aws_subnet', 'subnet_ids': 'aws_subnet',
                  'vpc_security_group_ids': 'aws_security_group', 'key_name': 'aws_key_pair'}
 FUNCTIONS = {'format', 'join', 'toset', 'tolist', 'tomap', 'length', 'concat', 'lookup', 'coalesce', 'try', 'can',
              'tostring', 'cidrsubnet', 'merge', 'replace', 'substr', 'lower', 'upper', 'split', 'keys', 'values', 'sort', 'jsonencode'}
@@ -198,6 +199,10 @@ def _settings(kind, values, unknown, policy):
             raise ValueError('EC2 requires an encrypted 8–30 GiB root volume')
     if kind == 'aws_subnet' and known('map_public_ip_on_launch') is not False:
         raise ValueError('Subnets must not assign public IPs')
+    if kind == 'aws_db_subnet_group':
+        subnets = known('subnet_ids')
+        if not isinstance(subnets, list) or len(subnets) < 2:
+            raise ValueError('RDS DB subnet group requires at least two private subnets')
 
 
 def validate_plan(plan, config, workspace_id, policy=None, destroy=False, owned=None):
@@ -234,14 +239,14 @@ def validate_plan(plan, config, workspace_id, policy=None, destroy=False, owned=
                 if field not in FIELDS[kind]:
                     continue
                 value, expression = after.get(field), entries[address].get(field)
-                if field == 'vpc_security_group_ids':
+                if field in ('vpc_security_group_ids', 'subnet_ids'):
                     if not isinstance(expression, list) or not expression:
-                        raise ValueError('EC2 requires explicit owned/authorized security groups')
+                        raise ValueError('Resource requires explicit owned/authorized targets: ' + target)
                     for index, expr in enumerate(expression):
                         _target(value[index] if isinstance(value, list) and index < len(value) else None, expr, target, entries, policy)
                 elif expression is not None:
                     _target(value, expression, target, entries, policy)
-                elif kind in ('aws_instance', 'aws_security_group', 'aws_subnet') and field != 'key_name':
+                elif kind in ('aws_instance', 'aws_security_group', 'aws_subnet', 'aws_db_subnet_group') and field != 'key_name':
                     raise ValueError('Implicit/default resource targets are not supported')
         if actions == ['create']:
             counts['resources_to_add'] += 1

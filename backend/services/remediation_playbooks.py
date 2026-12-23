@@ -49,6 +49,7 @@ BUCKET_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
 REGION_RE = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d+$")
 SG_ID_RE = re.compile(r"^sg-[A-Za-z0-9_-]{1,64}$")
 VPC_ID_RE = re.compile(r"^vpc-[A-Za-z0-9_-]{1,64}$")
+KMS_KEY_ID_RE = re.compile(r"^[A-Za-z0-9:_-]{8,128}$")
 PREFIX_RE = re.compile(r"^[a-z][a-z0-9-]{1,24}$")
 
 _SG_PORT_TO_RULE = {
@@ -117,6 +118,39 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "description": "Generate policy-compliant Terraform HCL creating a replacement security group in an authorized VPC with explicit TCP ingress restricted to approved admin CIDRs.",
         "required_params": ["vpc_id", "port"],
         "optional_params": ["admin_cidrs", "name_prefix"],
+    },
+    "kms_enable_key_rotation": {
+        "playbook_id": "kms_enable_key_rotation",
+        "title": "Enable automatic annual KMS key rotation",
+        "mode": "direct_api",
+        "action_type": "kms_enable_rotation",
+        "rules": ["KMS_KEY_ROTATION_DISABLED"],
+        "resource_type": "KMS_KEY",
+        "description": "Enable automatic annual rotation (kms:EnableKeyRotation) on an enabled customer-managed symmetric KMS key.",
+        "required_params": ["resource_id", "scan_id"],
+        "optional_params": [],
+    },
+    "ebs_enable_default_encryption": {
+        "playbook_id": "ebs_enable_default_encryption",
+        "title": "Enable regional EBS encryption by default",
+        "mode": "direct_api",
+        "action_type": "ebs_default_encryption",
+        "rules": ["EBS_VOLUME_UNENCRYPTED"],
+        "resource_type": "EBS_VOLUME",
+        "description": "Enable regional EBS encryption by default (ec2:EnableEbsEncryptionByDefault) so all newly created volumes and snapshot copies are encrypted automatically (existing volumes still require snapshot-copy migration).",
+        "required_params": ["scan_id"],
+        "optional_params": ["resource_id"],
+    },
+    "rds_create_private_network": {
+        "playbook_id": "rds_create_private_network",
+        "title": "Create private VPC, DB subnet group & restricted SG for RDS migration (Terraform)",
+        "mode": "terraform",
+        "action_type": "terraform_apply",
+        "rules": ["RDS_INSTANCE_PUBLIC"],
+        "resource_type": "RDS_INSTANCE",
+        "description": "Generate policy-compliant Terraform HCL provisioning a private RFC1918 VPC, two private subnets (map_public_ip_on_launch = false), an aws_db_subnet_group, and a private-CIDR database security group for migrating a public RDS instance.",
+        "required_params": [],
+        "optional_params": ["cidr_block", "name_prefix", "port"],
     },
 }
 
@@ -318,6 +352,85 @@ def _render_restricted_sg_hcl(region: str, vpc_id: str, port: int, admin_cidrs: 
     )
 
 
+def _render_rds_private_network_hcl(region: str, cidr_block: str, name_prefix: str, db_port: int) -> str:
+    network = ipaddress.ip_network(cidr_block, strict=True)
+    private_ranges = (
+        ipaddress.ip_network("10.0.0.0/8"),
+        ipaddress.ip_network("172.16.0.0/12"),
+        ipaddress.ip_network("192.168.0.0/16"),
+    )
+    if network.version != 4 or not 16 <= network.prefixlen <= 24 or not any(network.subnet_of(p) for p in private_ranges):
+        raise ValueError("RDS private VPC cidr_block must be an RFC1918 IPv4 network between /16 and /24")
+    subnet_prefix = max(24, network.prefixlen + 1)
+    if subnet_prefix > 28:
+        raise ValueError("RDS private VPC cidr_block is too narrow to derive two /24-/28 private subnets")
+    subnets = list(network.subnets(new_prefix=subnet_prefix))
+    if len(subnets) < 2:
+        raise ValueError("RDS private VPC cidr_block must allow at least two private subnets")
+    subnet_a, subnet_b = subnets[0].with_prefixlen, subnets[1].with_prefixlen
+    az_a, az_b = f"{region}a", f"{region}b"
+    vpc_cidr = network.with_prefixlen
+    return (
+        f'provider "aws" {{\n'
+        f'  region = "{region}"\n'
+        f'}}\n\n'
+        f'resource "aws_vpc" "rds_private" {{\n'
+        f'  cidr_block           = "{vpc_cidr}"\n'
+        f'  enable_dns_support   = true\n'
+        f'  enable_dns_hostnames = true\n'
+        f'  tags = {{\n'
+        f'    Name = "{name_prefix}-rds-vpc"\n'
+        f'  }}\n'
+        f'}}\n\n'
+        f'resource "aws_subnet" "rds_private_a" {{\n'
+        f'  vpc_id                  = aws_vpc.rds_private.id\n'
+        f'  cidr_block              = "{subnet_a}"\n'
+        f'  availability_zone       = "{az_a}"\n'
+        f'  map_public_ip_on_launch = false\n'
+        f'  tags = {{\n'
+        f'    Name = "{name_prefix}-rds-private-a"\n'
+        f'  }}\n'
+        f'}}\n\n'
+        f'resource "aws_subnet" "rds_private_b" {{\n'
+        f'  vpc_id                  = aws_vpc.rds_private.id\n'
+        f'  cidr_block              = "{subnet_b}"\n'
+        f'  availability_zone       = "{az_b}"\n'
+        f'  map_public_ip_on_launch = false\n'
+        f'  tags = {{\n'
+        f'    Name = "{name_prefix}-rds-private-b"\n'
+        f'  }}\n'
+        f'}}\n\n'
+        f'resource "aws_db_subnet_group" "rds_private" {{\n'
+        f'  name        = "{name_prefix}-rds-private"\n'
+        f'  description = "Private DB subnet group for migrating public RDS instances"\n'
+        f'  subnet_ids  = [aws_subnet.rds_private_a.id, aws_subnet.rds_private_b.id]\n'
+        f'  tags = {{\n'
+        f'    Name = "{name_prefix}-rds-private"\n'
+        f'  }}\n'
+        f'}}\n\n'
+        f'resource "aws_security_group" "rds_private" {{\n'
+        f'  name        = "{name_prefix}-rds-private-sg"\n'
+        f'  description = "Private VPC-only database security group on TCP port {db_port}"\n'
+        f'  vpc_id      = aws_vpc.rds_private.id\n\n'
+        f'  ingress {{\n'
+        f'    from_port   = {db_port}\n'
+        f'    to_port     = {db_port}\n'
+        f'    protocol    = "tcp"\n'
+        f'    cidr_blocks = ["{vpc_cidr}"]\n'
+        f'  }}\n\n'
+        f'  egress {{\n'
+        f'    from_port   = 443\n'
+        f'    to_port     = 443\n'
+        f'    protocol    = "tcp"\n'
+        f'    cidr_blocks = ["{vpc_cidr}"]\n'
+        f'  }}\n\n'
+        f'  tags = {{\n'
+        f'    Name = "{name_prefix}-rds-private-sg"\n'
+        f'  }}\n'
+        f'}}\n'
+    )
+
+
 def render_playbook(
     playbook_id: str,
     *,
@@ -469,6 +582,71 @@ def render_playbook(
             "policy_requirements": requirements,
         }
 
+    if pid == "kms_enable_key_rotation":
+        key_id = (resource_id or "").strip()
+        if not KMS_KEY_ID_RE.fullmatch(key_id):
+            raise ValueError("resource_id must be a valid KMS key ID")
+        return {
+            "playbook_id": pid,
+            "mode": "direct_api",
+            "action_type": "kms_enable_rotation",
+            "resource_id": key_id,
+            "resource_type": "KMS_KEY",
+            "rule": "KMS_KEY_ROTATION_DISABLED",
+            "description": f"Enable automatic annual key rotation on KMS key {key_id}",
+            "hcl": None,
+            "parameters": {"key_id": key_id},
+            "policy_requirements": [],
+        }
+
+    if pid == "ebs_enable_default_encryption":
+        clean_region = _validate_region(resolved_region)
+        target_res = (resource_id or f"ebs-default:{clean_region}").strip()
+        return {
+            "playbook_id": pid,
+            "mode": "direct_api",
+            "action_type": "ebs_default_encryption",
+            "resource_id": target_res,
+            "resource_type": "EBS_VOLUME",
+            "rule": "EBS_VOLUME_UNENCRYPTED",
+            "description": f"Enable regional EBS encryption by default in {clean_region}",
+            "hcl": None,
+            "parameters": {"region": clean_region},
+            "policy_requirements": [],
+        }
+
+    if pid == "rds_create_private_network":
+        clean_region = _validate_region(resolved_region)
+        clean_cidr = (cidr_block or "10.44.0.0/16").strip()
+        clean_prefix = (name_prefix or "aca-rds").strip().lower()
+        if not PREFIX_RE.fullmatch(clean_prefix):
+            raise ValueError("name_prefix must be 2-25 lowercase letters, digits, or hyphens starting with a letter")
+        db_port = 5432 if port is None else port
+        if not isinstance(db_port, int) or not 1 <= db_port <= 65535 or db_port in (22, 3389):
+            raise ValueError("Database port must be an explicit non-admin TCP port (e.g., 5432, 3306, 1433)")
+        hcl = _render_rds_private_network_hcl(clean_region, clean_cidr, clean_prefix, db_port)
+        validate_source(hcl, identity, policy=effective_policy)
+        return {
+            "playbook_id": pid,
+            "mode": "terraform",
+            "action_type": "terraform_apply",
+            "resource_id": (resource_id or clean_prefix).strip(),
+            "resource_type": "RDS_INSTANCE",
+            "rule": "RDS_INSTANCE_PUBLIC",
+            "description": (
+                f"Create private replacement VPC ({clean_cidr}), two private subnets, "
+                f"aws_db_subnet_group, and private TCP/{db_port} security group in {clean_region}"
+            ),
+            "hcl": hcl,
+            "parameters": {
+                "region": clean_region,
+                "cidr_block": clean_cidr,
+                "name_prefix": clean_prefix,
+                "port": db_port,
+            },
+            "policy_requirements": [],
+        }
+
     raise ValueError(f"Unsupported playbook: {meta['playbook_id']}")
 
 
@@ -501,6 +679,11 @@ def select_auto_playbook_for_finding(
     if rule == "DEFAULT_VPC_IN_USE":
         return {
             "playbook_id": "vpc_create_private_network",
+            "resource_id": resource_id,
+        }
+    if rule == "KMS_KEY_ROTATION_DISABLED" and KMS_KEY_ID_RE.fullmatch(resource_id):
+        return {
+            "playbook_id": "kms_enable_key_rotation",
             "resource_id": resource_id,
         }
     return None
@@ -1065,7 +1248,7 @@ def verify_remediation(execution_id: str, *, store=None) -> dict[str, Any]:
     scope = "Targeted single-resource inspection only; does not audit other AWS resources or security rules."
 
     finding_id = str(entry.get("finding_id") or "")
-    resource_id = str(entry.get("resource_id") or entry.get("sg_id") or "")
+    resource_id = str(entry.get("resource_id") or entry.get("sg_id") or entry.get("key_id") or "")
     resource_type = str(entry.get("resource_type") or ("EC2_SECURITY_GROUP" if entry.get("sg_id") else ""))
     rule = str(entry.get("rule") or _SG_PORT_TO_RULE.get(entry.get("port"), ""))
 
@@ -1101,12 +1284,36 @@ def verify_remediation(execution_id: str, *, store=None) -> dict[str, Any]:
             "errors": [],
         }
 
-    status, remaining, errors, message = _verify_target_rule(
-        connection,
-        rule=rule,
-        resource_id=resource_id,
-        finding_id=finding_id,
-    )
+    if entry.get("action_type") == "ebs_default_encryption":
+        try:
+            resp = connection.client("ec2", region_name=connection.region).get_ebs_encryption_by_default()
+            enabled = resp.get("EbsEncryptionByDefault")
+            if not isinstance(enabled, bool):
+                raise ValueError("Invalid EBS default encryption response")
+        except Exception as error:
+            status = "verification_incomplete"
+            remaining = []
+            errors = [{"operation": "get_ebs_encryption_by_default", **scanner._error(error)}]
+            message = f"Could not inspect regional EBS default encryption in {connection.region}."
+        else:
+            errors = []
+            remaining = []
+            if enabled:
+                status = "verified_fixed"
+                message = (
+                    f"Verified fixed: regional EBS encryption by default is enabled in {connection.region} "
+                    "(new volumes are encrypted automatically; existing unencrypted volumes still require snapshot migration)."
+                )
+            else:
+                status = "still_vulnerable"
+                message = f"Regional EBS encryption by default is still disabled in {connection.region}."
+    else:
+        status, remaining, errors, message = _verify_target_rule(
+            connection,
+            rule=rule,
+            resource_id=resource_id,
+            finding_id=finding_id,
+        )
     result = {
         **base,
         "verification_status": status,
