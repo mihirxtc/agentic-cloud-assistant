@@ -132,6 +132,8 @@ def test_s3_policy_acl_and_effective_blocks(clients, account_flags, bucket_flags
             client.get_public_access_block.return_value = {'PublicAccessBlockConfiguration': flags}
     clients['s3'].get_bucket_acl.return_value = {'Grants': [{'Grantee': {'URI': 'http://acs.amazonaws.com/groups/global/AuthenticatedUsers'}}] if acl else []}
     clients['s3'].get_bucket_policy_status.return_value = {'PolicyStatus': {'IsPublic': policy}}
+    clients['s3'].get_bucket_encryption.return_value = {'ServerSideEncryptionConfiguration': {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'}}]}}
+    clients['s3'].get_bucket_versioning.return_value = {'Status': 'Enabled'}
     result = scanner.scan_s3()
     assert result['count'] == 2
     assert result['buckets'][0]['is_public'] is expected
@@ -144,6 +146,8 @@ def test_s3_denied_acl_is_unknown_not_private(clients):
         client.get_public_access_block.return_value = {'PublicAccessBlockConfiguration': {}}
     clients['s3'].get_bucket_acl.side_effect = denied()
     clients['s3'].get_bucket_policy_status.return_value = {'PolicyStatus': {'IsPublic': False}}
+    clients['s3'].get_bucket_encryption.return_value = {'ServerSideEncryptionConfiguration': {'Rules': [{'ApplyServerSideEncryptionByDefault': {'SSEAlgorithm': 'AES256'}}]}}
+    clients['s3'].get_bucket_versioning.return_value = {'Status': 'Enabled'}
     result = scanner.scan_s3()
     assert result['buckets'][0]['is_public'] is None
     assert result['coverage'] == 'partial'

@@ -186,3 +186,17 @@ Each phase below contains concrete **tasks** and a ready-to-paste **Prompt** tai
 
 ### 5.4 CI/CD Release Automation, Playwright E2E & README/Diagram Refresh
 - **Goal:** Tag-triggered container image builds with SBOMs/digests, automated Playwright browser E2E job in CI, and updated `README.md` + `aca-diagrams/`.
+
+---
+
+## Phase 6 — Deeper Cloud Security Coverage, Guarded Playbooks & Audit Exports
+
+### 6.1 Deeper AWS Scanners: Lambda URLs/Roles, EKS Logging/Encryption, S3 Encryption/Versioning, Secrets Manager & GuardDuty *(Implemented on `phase-6-1-deeper-aws-scanners`)*
+- **Status:** Completed — 13 AWS services (+`secrets_manager`, +`guardduty`), 28 deterministic rules (+`S3_BUCKET_UNENCRYPTED`, `S3_BUCKET_VERSIONING_DISABLED`, `LAMBDA_FUNCTION_URL_PUBLIC`, `LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED`, `EKS_AUDIT_LOGGING_DISABLED`, `EKS_SECRETS_NOT_ENCRYPTED`, `SECRETS_MANAGER_ROTATION_DISABLED`, `GUARDDUTY_NOT_ENABLED`), CIS AWS v3.0 / SOC 2 compliance mappings for all 28 rules, MCP tools (`scan_secrets_manager_secrets`, `scan_guardduty_detectors`), RBAC + job-pruning registration, targeted `verify_remediation` support for all 8 new rules, `s3_harden_bucket` playbook matching, and `InfrastructurePanel` + `SecurityPanel` UI updates.
+- **Files:** `backend/services/aws_scanner.py`, `backend/services/security_analyzer.py`, `backend/services/scan_coverage.py`, `backend/services/health_score.py`, `backend/services/compliance.py`, `backend/services/remediation_playbooks.py`, `backend/mcp_server.py`, `backend/services/rbac.py`, `backend/services/jobs.py`, `backend/docs_generator.py`, `frontend/src/api/awsIdentity.js`, `frontend/src/utils/assessment.js`, `frontend/src/components/panels/InfrastructurePanel.jsx`, `frontend/src/components/panels/SecurityPanel.jsx`
+
+### 6.2 Expanded Deterministic Remediation Playbooks
+- **Goal:** Add guarded direct-API playbooks (with approval digests, target locks, drift checks, and reconciliation) for public RDS/Aurora snapshots, public Lambda policies, unrestricted EKS endpoints, weak IAM password policy, and stale IAM access keys.
+
+### 6.3 Audit & SIEM Exports (SARIF / CSV / NIST / PCI-DSS)
+- **Goal:** Add SARIF 2.1.0 finding export for GitHub Code Scanning / SIEMs, dedicated compliance audit report export, and NIST 800-53 / PCI-DSS framework mappings.

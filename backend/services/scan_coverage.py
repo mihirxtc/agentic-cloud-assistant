@@ -13,6 +13,8 @@ SERVICE_ITEMS = {
     "kms": "keys",
     "lambda": "functions",
     "eks": "clusters",
+    "secrets_manager": "secrets",
+    "guardduty": "detectors",
 }
 
 
@@ -173,6 +175,7 @@ def rule_coverage(scan, services):
         "RDS_INSTANCE_PUBLIC": ("rds", lambda item: isinstance(item.get("publicly_accessible"), bool)),
         "LAMBDA_PUBLIC_POLICY": ("lambda", lambda item: isinstance(item.get("has_public_policy"), bool)),
         "EKS_PUBLIC_ENDPOINT_UNRESTRICTED": ("eks", lambda item: isinstance(item.get("public_endpoint_unrestricted"), bool)),
+        "SECRETS_MANAGER_ROTATION_DISABLED": ("secrets_manager", lambda item: isinstance(item.get("rotation_enabled"), bool)),
     }
     result = {}
     for rule, (service, known) in checks.items():
@@ -375,6 +378,66 @@ def rule_coverage(scan, services):
             "unknown_resources": rt_unknown,
             "evaluated_count": rt_evaluated,
             "observed_count": rt_observed,
+        }
+
+    # Extended field-level checks on S3, Lambda, and EKS.
+    # Real scanners always populate these keys (True/False/None); skipping items where
+    # the key is absent keeps legacy/minimal scan fixtures backwards-compatible while
+    # strictly marking None/malformed fields as partial (unknown).
+    optional_bool_checks = (
+        ("S3_BUCKET_UNENCRYPTED", "s3", "encryption_enabled"),
+        ("S3_BUCKET_VERSIONING_DISABLED", "s3", "versioning_enabled"),
+        ("LAMBDA_FUNCTION_URL_PUBLIC", "lambda", "has_public_function_url"),
+        ("LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED", "lambda", "execution_role_overprivileged"),
+        ("EKS_AUDIT_LOGGING_DISABLED", "eks", "audit_logging_enabled"),
+        ("EKS_SECRETS_NOT_ENCRYPTED", "eks", "secrets_encrypted"),
+    )
+    for rule, service, field in optional_bool_checks:
+        svc_state = services[service]["status"]
+        if svc_state == "failed":
+            result[rule] = {"status": "failed", "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
+            continue
+        svc_data = scan.get(service, {}) if isinstance(scan.get(service), dict) else {}
+        svc_items = svc_data.get(SERVICE_ITEMS[service], [])
+        if not isinstance(svc_items, list):
+            svc_items = []
+        opt_unknown = []
+        opt_evaluated = 0
+        opt_observed = 0
+        for item in svc_items:
+            if not isinstance(item, dict):
+                opt_observed += 1
+                opt_unknown.append("unknown")
+                continue
+            if field not in item:
+                continue
+            opt_observed += 1
+            if isinstance(item.get(field), bool):
+                opt_evaluated += 1
+            else:
+                opt_unknown.append(item.get("name") or item.get("id") or "unknown")
+        result[rule] = {
+            "status": "partial" if opt_unknown else svc_state,
+            "unknown_resources": opt_unknown,
+            "evaluated_count": opt_evaluated,
+            "observed_count": opt_observed,
+        }
+
+    # Account/region-level GuardDuty detector enablement rule
+    gd_data = scan.get("guardduty", {}) if isinstance(scan.get("guardduty"), dict) else {}
+    gd_state = services["guardduty"]["status"]
+    if gd_state == "failed":
+        result["GUARDDUTY_NOT_ENABLED"] = {"status": "failed", "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
+    elif "has_enabled_detector" not in gd_data:
+        result["GUARDDUTY_NOT_ENABLED"] = {"status": gd_state, "unknown_resources": [], "evaluated_count": 0, "observed_count": 0}
+    elif isinstance(gd_data.get("has_enabled_detector"), bool):
+        result["GUARDDUTY_NOT_ENABLED"] = {"status": gd_state, "unknown_resources": [], "evaluated_count": 1, "observed_count": 1}
+    else:
+        result["GUARDDUTY_NOT_ENABLED"] = {
+            "status": "partial",
+            "unknown_resources": ["guardduty"],
+            "evaluated_count": 0,
+            "observed_count": 1,
         }
 
     return result

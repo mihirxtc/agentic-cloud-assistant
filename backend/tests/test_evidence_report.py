@@ -87,6 +87,8 @@ def env(environment, monkeypatch, operator_pw_hash):
                 "list_keys": {"Keys": []},
                 "list_functions": {"Functions": []},
                 "list_clusters": {"clusters": []},
+                "list_secrets": {"SecretList": []},
+                "list_detectors": {"DetectorIds": ["det-evidence-1"]},
                 "list_mfa_devices": {"MFADevices": [{"SerialNumber": "arn:aws:iam::111111111111:mfa/finance-admin"}]},
                 "list_attached_user_policies": {"AttachedPolicies": []},
                 "list_user_policies": {"PolicyNames": []},
@@ -110,6 +112,13 @@ def env(environment, monkeypatch, operator_pw_hash):
     }
     sdk.get_bucket_acl.return_value = {"Grants": []}
     sdk.get_bucket_policy_status.return_value = {"PolicyStatus": {"IsPublic": False}}
+    sdk.get_bucket_encryption.return_value = {
+        "ServerSideEncryptionConfiguration": {
+            "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+        }
+    }
+    sdk.get_bucket_versioning.return_value = {"Status": "Enabled"}
+    sdk.get_detector.return_value = {"Status": "ENABLED", "FindingPublishingFrequency": "SIX_HOURS"}
     sdk.get_account_password_policy.return_value = {"PasswordPolicy": {
         "MinimumPasswordLength": 14,
         "RequireSymbols": True,

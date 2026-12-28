@@ -1,6 +1,6 @@
-"""Deterministic compliance framework mapping and control rollups (Phase 5.2).
+"""Deterministic compliance framework mapping and control rollups (Phase 5.2 / 6.1).
 
-Maps all 20 built-in deterministic security rules to:
+Maps all 28 built-in deterministic security rules to:
   - CIS AWS Foundations Benchmark v3.0 (``CIS_AWS_3_0``)
   - SOC 2 Trust Services Criteria (``SOC2``)
 
@@ -81,6 +81,11 @@ CONTROLS: dict[str, dict[str, dict[str, str]]] = {
             "title": "Ensure IAM and resource policies enforce least privilege without public wildcards",
             "section": "Identity and Access Management",
         },
+        "2.1.2": {
+            "control_id": "2.1.2",
+            "title": "Ensure S3 bucket versioning and deletion protection are enabled",
+            "section": "Storage",
+        },
         "2.1.4": {
             "control_id": "2.1.4",
             "title": "Ensure that S3 buckets are configured with Block Public Access",
@@ -143,6 +148,11 @@ CONTROLS: dict[str, dict[str, dict[str, str]]] = {
             "title": "Prior to issuing or retaining credentials, users and access keys are registered, authorized, and reviewed",
             "section": "Common Criteria — Logical and Physical Access",
         },
+        "CC6.3": {
+            "control_id": "CC6.3",
+            "title": "Role-based access and least-privilege authorization limit permissions to what is required",
+            "section": "Common Criteria — Logical and Physical Access",
+        },
         "CC6.6": {
             "control_id": "CC6.6",
             "title": "Logical access security measures protect against threats outside system boundaries",
@@ -163,12 +173,18 @@ CONTROLS: dict[str, dict[str, dict[str, str]]] = {
             "title": "System components are monitored continuously for anomalies and security events",
             "section": "Common Criteria — System Operations",
         },
+        "A1.2": {
+            "control_id": "A1.2",
+            "title": "Recovery and data protection controls preserve data availability and guard against irreversible loss",
+            "section": "Availability Criteria",
+        },
     },
 }
 
-# Explicit mapping for all 20 built-in deterministic rules (validated against RULE_WEIGHTS).
-# LAMBDA_RUNTIME_DEPRECATED has no direct CIS AWS Foundations v3.0 control and is mapped
-# honestly to SOC 2 CC7.1 without inventing a CIS control ID.
+# Explicit mapping for all 28 built-in deterministic rules (validated against RULE_WEIGHTS).
+# Rules without a direct CIS AWS Foundations v3.0 control (e.g., Lambda runtime EOL,
+# EKS cluster controls, S3 default encryption, Secrets Manager rotation, GuardDuty) are
+# mapped honestly to SOC 2 without fabricating CIS AWS v3.0 control IDs.
 RULE_COMPLIANCE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
     "IAM_ROOT_NO_MFA": {
         "CIS_AWS_3_0": ("1.5",),
@@ -193,6 +209,14 @@ RULE_COMPLIANCE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
     "S3_BUCKET_PUBLIC": {
         "CIS_AWS_3_0": ("2.1.4",),
         "SOC2": ("CC6.6", "CC6.7"),
+    },
+    "S3_BUCKET_UNENCRYPTED": {
+        "CIS_AWS_3_0": (),
+        "SOC2": ("CC6.7",),
+    },
+    "S3_BUCKET_VERSIONING_DISABLED": {
+        "CIS_AWS_3_0": ("2.1.2",),
+        "SOC2": ("A1.2",),
     },
     "EBS_VOLUME_UNENCRYPTED": {
         "CIS_AWS_3_0": ("2.2.1",),
@@ -242,6 +266,14 @@ RULE_COMPLIANCE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
         "CIS_AWS_3_0": ("1.16",),
         "SOC2": ("CC6.1", "CC6.6"),
     },
+    "LAMBDA_FUNCTION_URL_PUBLIC": {
+        "CIS_AWS_3_0": ("1.16",),
+        "SOC2": ("CC6.1", "CC6.6"),
+    },
+    "LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED": {
+        "CIS_AWS_3_0": ("1.16",),
+        "SOC2": ("CC6.1", "CC6.3"),
+    },
     "LAMBDA_RUNTIME_DEPRECATED": {
         "CIS_AWS_3_0": (),
         "SOC2": ("CC7.1",),
@@ -249,6 +281,22 @@ RULE_COMPLIANCE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
     "EKS_PUBLIC_ENDPOINT_UNRESTRICTED": {
         "CIS_AWS_3_0": ("5.2",),
         "SOC2": ("CC6.6",),
+    },
+    "EKS_AUDIT_LOGGING_DISABLED": {
+        "CIS_AWS_3_0": (),
+        "SOC2": ("CC7.2",),
+    },
+    "EKS_SECRETS_NOT_ENCRYPTED": {
+        "CIS_AWS_3_0": (),
+        "SOC2": ("CC6.7",),
+    },
+    "SECRETS_MANAGER_ROTATION_DISABLED": {
+        "CIS_AWS_3_0": (),
+        "SOC2": ("CC6.1", "CC6.7"),
+    },
+    "GUARDDUTY_NOT_ENABLED": {
+        "CIS_AWS_3_0": (),
+        "SOC2": ("CC7.2",),
     },
 }
 

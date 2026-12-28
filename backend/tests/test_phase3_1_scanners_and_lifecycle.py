@@ -61,6 +61,7 @@ def _clean_scan(account_id="111111111111", region="eu-west-1"):
     scan["rds"]["snapshots"] = []
     scan["rds"]["snapshots_inventory_complete"] = True
     scan["cloudtrail"]["has_active_multi_region_trail"] = True
+    scan["guardduty"]["has_enabled_detector"] = True
     return scan
 
 

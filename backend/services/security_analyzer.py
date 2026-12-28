@@ -1047,8 +1047,340 @@ def check_eks_public_endpoint_unrestricted(eks_data: dict, account_id: str = "",
     return findings
 
 
+def check_s3_bucket_unencrypted(s3_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM findings for S3 buckets without default server-side encryption."""
+    findings = []
+    try:
+        if s3_data.get("status") not in ("ok", "partial"):
+            return []
+        for bucket in s3_data.get("buckets", []):
+            if not isinstance(bucket, dict) or bucket.get("encryption_enabled") is not False:
+                continue
+            bucket_name = bucket.get("name", "unknown")
+            finding_id = stable_finding_id(
+                "S3_BUCKET_UNENCRYPTED", bucket_name, account_id=account_id, region="global"
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=bucket_name,
+                    resource_type="S3_BUCKET",
+                    rule="S3_BUCKET_UNENCRYPTED",
+                    severity="MEDIUM",
+                    title="S3 bucket does not have explicit default encryption configured",
+                    description=(
+                        f"Bucket {bucket_name} has no default server-side encryption configuration "
+                        f"returned by GetBucketEncryption."
+                    ),
+                    recommendation=(
+                        "Configure explicit default server-side encryption (SSE-S3 AES256 or SSE-KMS) "
+                        "on the S3 bucket."
+                    ),
+                    metadata={"bucket_name": bucket_name, "encryption_enabled": False},
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_s3_bucket_versioning_disabled(s3_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return LOW findings for S3 buckets without versioning enabled."""
+    findings = []
+    try:
+        if s3_data.get("status") not in ("ok", "partial"):
+            return []
+        for bucket in s3_data.get("buckets", []):
+            if not isinstance(bucket, dict) or bucket.get("versioning_enabled") is not False:
+                continue
+            bucket_name = bucket.get("name", "unknown")
+            ver_status = bucket.get("versioning_status") or "Disabled"
+            finding_id = stable_finding_id(
+                "S3_BUCKET_VERSIONING_DISABLED", bucket_name, account_id=account_id, region="global"
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=bucket_name,
+                    resource_type="S3_BUCKET",
+                    rule="S3_BUCKET_VERSIONING_DISABLED",
+                    severity="LOW",
+                    title="S3 bucket versioning is not enabled",
+                    description=(
+                        f"Bucket {bucket_name} has versioning status '{ver_status}', leaving objects "
+                        f"unprotected against accidental overwrite or deletion."
+                    ),
+                    recommendation=(
+                        "Enable S3 bucket versioning (and lifecycle expiration rules for noncurrent versions) "
+                        "to protect against accidental or malicious object deletion."
+                    ),
+                    metadata={"bucket_name": bucket_name, "versioning_status": ver_status},
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_lambda_function_url_public(lambda_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH findings for Lambda functions exposing a public Function URL (AuthType=NONE)."""
+    findings = []
+    try:
+        if lambda_data.get("status") not in ("ok", "partial"):
+            return []
+        for fn in lambda_data.get("functions", []):
+            if not isinstance(fn, dict) or fn.get("has_public_function_url") is not True:
+                continue
+            fn_name = fn.get("name") or fn.get("id") or "unknown"
+            finding_id = stable_finding_id(
+                "LAMBDA_FUNCTION_URL_PUBLIC", fn_name, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=fn_name,
+                    resource_type="LAMBDA_FUNCTION",
+                    rule="LAMBDA_FUNCTION_URL_PUBLIC",
+                    severity="HIGH",
+                    title="Lambda Function URL allows unauthenticated public access",
+                    description=(
+                        f"Lambda function {fn_name} has a Function URL configured with AuthType='NONE', "
+                        f"allowing unauthenticated HTTP invocation from the internet."
+                    ),
+                    recommendation=(
+                        "Set Function URL AuthType to AWS_IAM, front the function with an authenticated "
+                        "API Gateway/CloudFront authorizer, or delete the unused Function URL."
+                    ),
+                    metadata={
+                        "function_name": fn_name,
+                        "function_arn": fn.get("arn"),
+                        "function_url_auth_type": fn.get("function_url_auth_type") or "NONE",
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_lambda_execution_role_overprivileged(lambda_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH findings for Lambda functions whose execution role grants wildcard admin (*:*) access."""
+    findings = []
+    try:
+        if lambda_data.get("status") not in ("ok", "partial"):
+            return []
+        for fn in lambda_data.get("functions", []):
+            if not isinstance(fn, dict) or fn.get("execution_role_overprivileged") is not True:
+                continue
+            fn_name = fn.get("name") or fn.get("id") or "unknown"
+            role_name = fn.get("execution_role_name") or "unknown"
+            policies = fn.get("overprivileged_policies") if isinstance(fn.get("overprivileged_policies"), list) else []
+            finding_id = stable_finding_id(
+                "LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED", fn_name, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=fn_name,
+                    resource_type="LAMBDA_FUNCTION",
+                    rule="LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED",
+                    severity="HIGH",
+                    title="Lambda execution role grants wildcard administrative permissions",
+                    description=(
+                        f"Lambda function {fn_name} executes with IAM role '{role_name}' which grants "
+                        f"unrestricted administrative permissions ({', '.join(policies) or 'Action:* on Resource:*'}). "
+                        f"A code or dependency compromise would yield full AWS account control."
+                    ),
+                    recommendation=(
+                        "Replace administrative policies on the Lambda execution role with a least-privilege "
+                        "IAM policy scoped strictly to the actions and resource ARNs the function requires."
+                    ),
+                    metadata={
+                        "function_name": fn_name,
+                        "function_arn": fn.get("arn"),
+                        "execution_role_name": role_name,
+                        "overprivileged_policies": policies,
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_eks_audit_logging_disabled(eks_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM findings for EKS clusters without control-plane audit logging enabled."""
+    findings = []
+    try:
+        if eks_data.get("status") not in ("ok", "partial"):
+            return []
+        for cluster in eks_data.get("clusters", []):
+            if not isinstance(cluster, dict) or cluster.get("audit_logging_enabled") is not False:
+                continue
+            name = cluster.get("name") or cluster.get("id") or "unknown"
+            enabled = cluster.get("enabled_log_types") if isinstance(cluster.get("enabled_log_types"), list) else []
+            finding_id = stable_finding_id(
+                "EKS_AUDIT_LOGGING_DISABLED", name, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=name,
+                    resource_type="EKS_CLUSTER",
+                    rule="EKS_AUDIT_LOGGING_DISABLED",
+                    severity="MEDIUM",
+                    title="EKS cluster control-plane audit logging is disabled",
+                    description=(
+                        f"EKS cluster {name} does not have Kubernetes 'audit' control-plane logs enabled "
+                        f"(enabled log types: {', '.join(enabled) or 'none'}). Without audit logs, "
+                        f"unauthorized Kubernetes API activity cannot be investigated."
+                    ),
+                    recommendation=(
+                        "Enable EKS control-plane logging for at least 'audit' (and ideally 'api' and "
+                        "'authenticator') delivering logs to CloudWatch Logs."
+                    ),
+                    metadata={
+                        "cluster_name": name,
+                        "cluster_arn": cluster.get("arn"),
+                        "enabled_log_types": enabled,
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_eks_secrets_not_encrypted(eks_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM findings for EKS clusters without KMS envelope encryption for Kubernetes secrets."""
+    findings = []
+    try:
+        if eks_data.get("status") not in ("ok", "partial"):
+            return []
+        for cluster in eks_data.get("clusters", []):
+            if not isinstance(cluster, dict) or cluster.get("secrets_encrypted") is not False:
+                continue
+            name = cluster.get("name") or cluster.get("id") or "unknown"
+            finding_id = stable_finding_id(
+                "EKS_SECRETS_NOT_ENCRYPTED", name, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=name,
+                    resource_type="EKS_CLUSTER",
+                    rule="EKS_SECRETS_NOT_ENCRYPTED",
+                    severity="MEDIUM",
+                    title="EKS cluster Kubernetes secrets are not envelope-encrypted with KMS",
+                    description=(
+                        f"EKS cluster {name} has no encryptionConfig protecting Kubernetes 'secrets' "
+                        f"in etcd with a customer-managed KMS key."
+                    ),
+                    recommendation=(
+                        "Associate a customer-managed KMS key for Kubernetes 'secrets' envelope encryption "
+                        "(eks:AssociateEncryptionConfig)."
+                    ),
+                    metadata={
+                        "cluster_name": name,
+                        "cluster_arn": cluster.get("arn"),
+                        "secrets_encrypted": False,
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_secrets_manager_rotation_disabled(secrets_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return MEDIUM findings for Secrets Manager secrets without automatic rotation enabled."""
+    findings = []
+    try:
+        if secrets_data.get("status") not in ("ok", "partial"):
+            return []
+        for secret in secrets_data.get("secrets", []):
+            if not isinstance(secret, dict) or secret.get("rotation_enabled") is not False:
+                continue
+            name = secret.get("name") or secret.get("id") or "unknown"
+            finding_id = stable_finding_id(
+                "SECRETS_MANAGER_ROTATION_DISABLED", name, account_id=account_id, region=region
+            )
+            findings.append(
+                make_finding(
+                    finding_id=finding_id,
+                    resource_id=name,
+                    resource_type="SECRETS_MANAGER_SECRET",
+                    rule="SECRETS_MANAGER_ROTATION_DISABLED",
+                    severity="MEDIUM",
+                    title="Secrets Manager secret does not have automatic rotation enabled",
+                    description=(
+                        f"Secrets Manager secret '{name}' does not have automatic rotation configured, "
+                        f"increasing exposure if stored credentials are leaked."
+                    ),
+                    recommendation=(
+                        "Enable automatic secret rotation with a rotation Lambda or managed rotation schedule "
+                        "(for example, every 30 to 90 days)."
+                    ),
+                    metadata={
+                        "secret_name": name,
+                        "secret_arn": secret.get("arn"),
+                        "rotation_enabled": False,
+                    },
+                )
+            )
+    except Exception:
+        return []
+    return findings
+
+
+def check_guardduty_not_enabled(guardduty_data: dict, account_id: str = "", region: str = "") -> list:
+    """Return HIGH finding when no enabled GuardDuty detector exists in the inspected region."""
+    try:
+        if guardduty_data.get("status") not in ("ok", "partial"):
+            return []
+        if guardduty_data.get("has_enabled_detector") is not False:
+            return []
+        if account_id and region:
+            resource_id = f"guardduty:{account_id}:{region}"
+        elif region:
+            resource_id = f"guardduty:{region}"
+        else:
+            resource_id = "guardduty"
+        finding_id = stable_finding_id(
+            "GUARDDUTY_NOT_ENABLED", resource_id, account_id=account_id, region=region
+        )
+        detectors = guardduty_data.get("detectors", [])
+        detector_count = len(detectors) if isinstance(detectors, list) else 0
+        return [
+            make_finding(
+                finding_id=finding_id,
+                resource_id=resource_id,
+                resource_type="GUARDDUTY_ACCOUNT",
+                rule="GUARDDUTY_NOT_ENABLED",
+                severity="HIGH",
+                title="AWS GuardDuty threat detection is not enabled in this region",
+                description=(
+                    f"Inspected {detector_count} GuardDuty detector(s) in {region or 'the selected region'} "
+                    f"and found none enabled. Without GuardDuty, malicious reconnaissance, compromised "
+                    f"credentials, and anomalous API activity may go undetected."
+                ),
+                recommendation=(
+                    "Enable AWS GuardDuty in all active AWS regions (or via AWS Organizations delegated "
+                    "administrator) and route findings to alerting channels."
+                ),
+                metadata={
+                    "observed_detector_count": detector_count,
+                    "has_enabled_detector": False,
+                    "region": region or None,
+                },
+            )
+        ]
+    except Exception:
+        return []
+
+
 def run_security_analysis(scan_data: dict) -> list:
-    """Run all 20 deterministic security rules and return findings sorted HIGH → MEDIUM → LOW."""
+    """Run all 28 deterministic security rules and return findings sorted HIGH → MEDIUM → LOW."""
     identity = scan_data.get("aws_identity") if isinstance(scan_data.get("aws_identity"), dict) else {}
     account_id = str(identity.get("account_id") or "")
     region = str(identity.get("region") or "")
@@ -1063,12 +1395,16 @@ def run_security_analysis(scan_data: dict) -> list:
     kms_data = scan_data.get("kms", {})
     lambda_data = scan_data.get("lambda", {})
     eks_data = scan_data.get("eks", {})
+    secrets_data = scan_data.get("secrets_manager", {})
+    guardduty_data = scan_data.get("guardduty", {})
 
     all_findings = []
 
     all_findings.extend(check_ssh_port_open(security_groups_data, account_id=account_id, region=region))
     all_findings.extend(check_rdp_port_open(security_groups_data, account_id=account_id, region=region))
     all_findings.extend(check_s3_bucket_public(s3_data, account_id=account_id, region=region))
+    all_findings.extend(check_s3_bucket_unencrypted(s3_data, account_id=account_id, region=region))
+    all_findings.extend(check_s3_bucket_versioning_disabled(s3_data, account_id=account_id, region=region))
     all_findings.extend(check_iam_user_no_mfa(iam_data, account_id=account_id, region=region))
     all_findings.extend(check_unrestricted_traffic(security_groups_data, account_id=account_id, region=region))
     all_findings.extend(check_iam_user_inactive(iam_data, account_id=account_id, region=region))
@@ -1084,8 +1420,14 @@ def run_security_analysis(scan_data: dict) -> list:
     all_findings.extend(check_cloudtrail_management_events(cloudtrail_data, account_id=account_id, region=region))
     all_findings.extend(check_kms_key_rotation_disabled(kms_data, account_id=account_id, region=region))
     all_findings.extend(check_lambda_public_policy(lambda_data, account_id=account_id, region=region))
+    all_findings.extend(check_lambda_function_url_public(lambda_data, account_id=account_id, region=region))
+    all_findings.extend(check_lambda_execution_role_overprivileged(lambda_data, account_id=account_id, region=region))
     all_findings.extend(check_lambda_runtime_deprecated(lambda_data, account_id=account_id, region=region))
     all_findings.extend(check_eks_public_endpoint_unrestricted(eks_data, account_id=account_id, region=region))
+    all_findings.extend(check_eks_audit_logging_disabled(eks_data, account_id=account_id, region=region))
+    all_findings.extend(check_eks_secrets_not_encrypted(eks_data, account_id=account_id, region=region))
+    all_findings.extend(check_secrets_manager_rotation_disabled(secrets_data, account_id=account_id, region=region))
+    all_findings.extend(check_guardduty_not_enabled(guardduty_data, account_id=account_id, region=region))
 
     return sorted(
         all_findings,

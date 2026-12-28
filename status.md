@@ -1,6 +1,26 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **23 December 2026** (UTC).
+Updated: **28 December 2026** (UTC).
+
+## Deeper AWS Scanners: Lambda URLs & Execution Roles, EKS Audit Logging & Secrets Encryption, S3 Encryption & Versioning, Secrets Manager & GuardDuty (Phase 6.1) — 28 December 2026
+
+Implemented Phase 6.1 on branch `phase-6-1-deeper-aws-scanners` (from `main` `d86a2e3`), expanding read-only AWS security coverage from 11 services / 20 rules to **13 services / 28 deterministic rules** while preserving strict `complete`/`partial`/`failed` coverage, fail-closed unknown (`None`) guards, CIS AWS v3.0 / SOC 2 compliance mappings, RBAC tool mapping, and target-specific post-fix verification:
+
+- **Extended & new read-only AWS scanners (`backend/services/aws_scanner.py`):**
+  - Extended `scan_s3()` with `get_bucket_encryption` (`encryption_enabled`, `encryption_algorithm`) and `get_bucket_versioning` (`versioning_enabled`, `versioning_status`), treating `ServerSideEncryptionConfigurationNotFoundError` as `False` and `AccessDenied` as unknown (`None`).
+  - Extended `scan_lambda(region)` with `get_function_url_config` (`AuthType=NONE` vs `AWS_IAM`, `ResourceNotFoundException` → `False`) and per-role-cached IAM execution role inspection (`list_attached_role_policies`, `get_policy`/`get_policy_version`, `list_role_policies`, `get_role_policy`) flagging `AdministratorAccess` and unrestricted `Allow` `Action:*`/`Resource:*` policies.
+  - Extended `scan_eks(region)` to extract control-plane `audit` logging (`logging.clusterLogging`) and Kubernetes `secrets` KMS envelope encryption (`encryptionConfig`) from `describe_cluster` with zero extra API calls.
+  - Added `scan_secrets_manager(region)` inspecting `list_secrets` metadata (`RotationEnabled` only — strictly never calling `get_secret_value`).
+  - Added `scan_guardduty(region)` inspecting `list_detectors` + `get_detector` to determine regional `has_enabled_detector` (`True` / `False` / `None`).
+- **Eight new deterministic rules, coverage, health weights & compliance mapping (`backend/services/security_analyzer.py`, `backend/services/scan_coverage.py`, `backend/services/health_score.py`, `backend/services/compliance.py`):**
+  - Added `S3_BUCKET_UNENCRYPTED` (MEDIUM), `S3_BUCKET_VERSIONING_DISABLED` (LOW), `LAMBDA_FUNCTION_URL_PUBLIC` (HIGH), `LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED` (HIGH), `EKS_AUDIT_LOGGING_DISABLED` (MEDIUM), `EKS_SECRETS_NOT_ENCRYPTED` (MEDIUM), `SECRETS_MANAGER_ROTATION_DISABLED` (MEDIUM), and `GUARDDUTY_NOT_ENABLED` (HIGH).
+  - Registered `secrets_manager` and `guardduty` in `SERVICE_ITEMS`, rule-level unknown tracking in `rule_coverage()` (backwards-compatible when legacy fixtures omit extended optional keys on `s3`/`lambda`/`eks`, while strictly marking `None`/malformed fields `partial`), all 8 weights in `RULE_WEIGHTS`, and authentic CIS AWS v3.0 (`2.1.2`, `1.16`) + SOC 2 (`CC6.1`, `CC6.3`, `CC6.6`, `CC6.7`, `CC7.2`, `A1.2`) mappings across all 28 rules.
+- **MCP tools, RBAC, jobs, targeted verification & frontend UI (`backend/mcp_server.py`, `backend/services/rbac.py`, `backend/services/jobs.py`, `backend/docs_generator.py`, `backend/services/remediation_playbooks.py`, `frontend/src/api/awsIdentity.js`, `frontend/src/utils/assessment.js`, `frontend/src/components/panels/InfrastructurePanel.jsx`, `frontend/src/components/panels/SecurityPanel.jsx`):**
+  - Exposed `scan_secrets_manager_secrets` and `scan_guardduty_detectors` (`viewer` in `TOOL_MIN_ROLE`, included in `PRUNABLE_READ_OPERATIONS`, Swagger `AWS Scanning` group, and `full_aws_scan`).
+  - Added targeted `verify_remediation(execution_id)` support for all 8 new rules and mapped `s3_harden_bucket` to `S3_BUCKET_UNENCRYPTED` and `S3_BUCKET_VERSIONING_DISABLED` in backend + `SecurityPanel.jsx`.
+  - Added `Secrets` and `GuardDuty` tiles/colors to `InfrastructurePanel` and `INFRASTRUCTURE_SERVICES` (13 services total), updated `docs/sandbox-acceptance.md` IAM policy (without `secretsmanager:GetSecretValue`), `docs/release-checklist.md`, and `todo.md`, and added `backend/tests/test_phase6_1_deeper_scanners.py`.
+- **Verification (28 December 2026 — pending CI / verification host):**
+  - Local test/build execution skipped on this machine per operator request; run `cd backend && ../.venv/bin/python -m pytest -q` (including new `tests/test_phase6_1_deeper_scanners.py`), `cd frontend && npm run lint && npm test && npm run build`, and `git diff --check` in CI or on the verification machine before merging.
 
 ## Compliance Framework Mapping (CIS AWS v3.0 / SOC 2) & Additional Remediation Playbooks (Phase 5.2) — 23 December 2026
 

@@ -36,9 +36,9 @@ def fake_terraform(*args, **kwargs):
 def verified(environment, monkeypatch):
     server, _, store, _ = environment
     value = connection()
-    clients = {name: Mock() for name in ('ec2', 's3', 's3control', 'iam', 'ce', 'rds', 'cloudtrail', 'kms', 'lambda', 'eks')}
+    clients = {name: Mock() for name in ('ec2', 's3', 's3control', 'iam', 'ce', 'rds', 'cloudtrail', 'kms', 'lambda', 'eks', 'secretsmanager', 'guardduty')}
     value.session.client.side_effect = lambda service, **kwargs: clients[service]
-    for name in ('ec2', 's3', 'iam', 'rds', 'kms', 'lambda', 'eks'):
+    for name in ('ec2', 's3', 'iam', 'rds', 'kms', 'lambda', 'eks', 'secretsmanager', 'guardduty'):
         clients[name].get_paginator.return_value.paginate.return_value = []
     clients['s3control'].get_public_access_block.return_value = {'PublicAccessBlockConfiguration': {}}
     clients['iam'].get_account_password_policy.return_value = {'PasswordPolicy': {

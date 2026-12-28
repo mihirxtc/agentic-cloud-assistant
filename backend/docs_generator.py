@@ -39,6 +39,8 @@ _TOOL_GROUPS: dict[str, str] = {
     "scan_kms_keys":                      "AWS Scanning",
     "scan_lambda_functions":              "AWS Scanning",
     "scan_eks_clusters":                  "AWS Scanning",
+    "scan_secrets_manager_secrets":       "AWS Scanning",
+    "scan_guardduty_detectors":           "AWS Scanning",
     "analyse_security_findings":          "Security",
     "run_security_analysis_with_summary": "Security",
     "get_compliance_mapping":             "Security",
