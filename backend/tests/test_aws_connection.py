@@ -54,6 +54,8 @@ def verified(environment, monkeypatch):
     clients['cloudtrail'].get_event_selectors.return_value = {'EventSelectors': [{
         'IncludeManagementEvents': True, 'ReadWriteType': 'All',
     }]}
+    clients['guardduty'].get_paginator.return_value.paginate.return_value = [{'DetectorIds': ['det-test-1']}]
+    clients['guardduty'].get_detector.return_value = {'Status': 'ENABLED', 'FindingPublishingFrequency': 'SIX_HOURS'}
     clients['ce'].get_cost_and_usage.return_value = {'ResultsByTime': []}
     clients['ec2'].describe_security_groups.return_value = {'SecurityGroups': [{
         'GroupId': 'sg-test', 'IpPermissions': [{'IpProtocol': 'tcp', 'FromPort': 22, 'ToPort': 22,
