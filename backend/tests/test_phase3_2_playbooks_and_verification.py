@@ -481,6 +481,8 @@ def test_agent_run_uses_deterministic_s3_playbook_when_authorized_without_llm(ph
         "kms": {"status": "ok", "keys": [], "count": 0},
         "lambda": {"status": "ok", "functions": [], "count": 0},
         "eks": {"status": "ok", "clusters": [], "count": 0},
+        "secrets_manager": {"status": "ok", "secrets": [], "count": 0},
+        "guardduty": {"status": "ok", "detectors": [], "count": 0, "has_enabled_detector": True},
     })
 
     llm_spy = AsyncMock(side_effect=AssertionError("LLM must not be called when deterministic playbook applies"))
