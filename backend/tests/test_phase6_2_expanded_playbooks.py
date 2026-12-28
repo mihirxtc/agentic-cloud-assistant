@@ -70,7 +70,6 @@ def phase62_env(tmp_path, monkeypatch):
     monkeypatch.setattr("services.action_service.get_connection", lambda region="": conn)
     monkeypatch.setattr("services.remediation_playbooks.get_connection", lambda region="": conn)
     monkeypatch.setattr("services.aws_scanner.get_connection", lambda region="": conn)
-    monkeypatch.setattr(jobs, "active_job", SimpleNamespace(get=lambda: {"job_id": "in-worker"}))
 
     scan_id = store.record_scan(
         conn.identity,
@@ -90,7 +89,11 @@ def phase62_env(tmp_path, monkeypatch):
             "guardduty": {"status": "ok", "detectors": [], "count": 0, "has_enabled_detector": True},
         },
     )
-    return SimpleNamespace(store=store, clients=clients, conn=conn, scan_id=scan_id)
+    tok = jobs.active_job.set(lambda stage, eid=None: None)
+    try:
+        yield SimpleNamespace(store=store, clients=clients, conn=conn, scan_id=scan_id)
+    finally:
+        jobs.active_job.reset(tok)
 
 
 # ---------------------------------------------------------------------------
