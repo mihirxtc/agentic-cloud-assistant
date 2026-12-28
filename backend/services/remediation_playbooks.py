@@ -24,12 +24,17 @@ from services.security_analyzer import (
     check_cloudtrail_multi_region,
     check_default_vpc,
     check_ebs_volumes_unencrypted,
+    check_eks_audit_logging_disabled,
     check_eks_public_endpoint_unrestricted,
+    check_eks_secrets_not_encrypted,
+    check_guardduty_not_enabled,
     check_iam_access_keys_stale,
     check_iam_password_policy,
     check_iam_root_no_mfa,
     check_iam_user_no_mfa,
     check_kms_key_rotation_disabled,
+    check_lambda_execution_role_overprivileged,
+    check_lambda_function_url_public,
     check_lambda_public_policy,
     check_lambda_runtime_deprecated,
     check_rdp_port_open,
@@ -37,6 +42,9 @@ from services.security_analyzer import (
     check_rds_instances_public,
     check_rds_snapshots_public,
     check_s3_bucket_public,
+    check_s3_bucket_unencrypted,
+    check_s3_bucket_versioning_disabled,
+    check_secrets_manager_rotation_disabled,
     check_ssh_port_open,
     check_unrestricted_traffic,
 )
@@ -91,7 +99,7 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "title": "Harden S3 bucket (Public Access Block + AES256 + Versioning)",
         "mode": "terraform",
         "action_type": "terraform_apply",
-        "rules": ["S3_BUCKET_PUBLIC"],
+        "rules": ["S3_BUCKET_PUBLIC", "S3_BUCKET_UNENCRYPTED", "S3_BUCKET_VERSIONING_DISABLED"],
         "resource_type": "S3_BUCKET",
         "description": "Generate policy-compliant Terraform HCL enforcing all four S3 Public Access Block flags, AES256 default encryption, and bucket versioning.",
         "required_params": ["resource_id"],
@@ -1227,6 +1235,235 @@ def _verify_target_rule(
         if remaining:
             return ("still_vulnerable", remaining, [], f"EKS cluster {resource_id} still exposes its public endpoint to 0.0.0.0/0 or ::/0.")
         return ("verified_fixed", [], [], f"Verified fixed: EKS cluster {resource_id} no longer exposes an unrestricted public API endpoint.")
+
+    if rule == "S3_BUCKET_UNENCRYPTED":
+        client = connection.client("s3")
+        try:
+            enc_resp = client.get_bucket_encryption(Bucket=resource_id)
+            rules = (
+                (enc_resp.get("ServerSideEncryptionConfiguration") or {}).get("Rules")
+                if isinstance(enc_resp, dict)
+                else None
+            )
+            if not isinstance(rules, list):
+                raise ValueError("Invalid S3 get_bucket_encryption response")
+            algos = [
+                (r.get("ApplyServerSideEncryptionByDefault") or {}).get("SSEAlgorithm")
+                for r in rules
+                if isinstance(r, dict)
+            ]
+            enc_enabled = any(isinstance(a, str) and a.strip() for a in algos)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in (
+                "ServerSideEncryptionConfigurationNotFoundError",
+                "NoSuchServerSideEncryptionConfiguration",
+            ):
+                enc_enabled = False
+            else:
+                return (
+                    "verification_incomplete",
+                    [],
+                    [{"operation": "get_bucket_encryption", **scanner._error(error)}],
+                    f"S3 default encryption inspection failed for {resource_id}.",
+                )
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "get_bucket_encryption", **scanner._error(error)}],
+                f"S3 default encryption inspection failed for {resource_id}.",
+            )
+        s3_data = {"status": "ok", "buckets": [{"name": resource_id, "encryption_enabled": enc_enabled}]}
+        remaining = check_s3_bucket_unencrypted(s3_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"S3 bucket {resource_id} still lacks default server-side encryption.")
+        return ("verified_fixed", [], [], f"Verified fixed: S3 bucket {resource_id} has default server-side encryption enabled.")
+
+    if rule == "S3_BUCKET_VERSIONING_DISABLED":
+        client = connection.client("s3")
+        try:
+            ver_resp = client.get_bucket_versioning(Bucket=resource_id)
+            if not isinstance(ver_resp, dict):
+                raise ValueError("Invalid S3 get_bucket_versioning response")
+            raw_status = ver_resp.get("Status")
+            ver_status = "Disabled" if raw_status in (None, "") else raw_status
+            if not isinstance(ver_status, str):
+                raise ValueError("Invalid S3 versioning status")
+            ver_enabled = ver_status == "Enabled"
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "get_bucket_versioning", **scanner._error(error)}],
+                f"S3 versioning inspection failed for {resource_id}.",
+            )
+        s3_data = {"status": "ok", "buckets": [{"name": resource_id, "versioning_enabled": ver_enabled, "versioning_status": ver_status}]}
+        remaining = check_s3_bucket_versioning_disabled(s3_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"S3 bucket {resource_id} still has versioning '{ver_status}'.")
+        return ("verified_fixed", [], [], f"Verified fixed: S3 bucket {resource_id} has versioning enabled.")
+
+    if rule == "LAMBDA_FUNCTION_URL_PUBLIC":
+        client = connection.client("lambda", region_name=region)
+        try:
+            url_resp = client.get_function_url_config(FunctionName=resource_id)
+            if not isinstance(url_resp, dict):
+                raise ValueError("Invalid Lambda get_function_url_config response")
+            auth_type = url_resp.get("AuthType")
+            if not isinstance(auth_type, str) or not auth_type.strip():
+                raise ValueError("Invalid Lambda Function URL AuthType")
+            has_public_url = auth_type.strip().upper() == "NONE"
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                has_public_url = False
+                auth_type = None
+            else:
+                return (
+                    "verification_incomplete",
+                    [],
+                    [{"operation": "get_function_url_config", **scanner._error(error)}],
+                    f"Lambda Function URL inspection failed for {resource_id}.",
+                )
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "get_function_url_config", **scanner._error(error)}],
+                f"Lambda Function URL inspection failed for {resource_id}.",
+            )
+        lambda_data = {"status": "ok", "functions": [{
+            "name": resource_id,
+            "has_public_function_url": has_public_url,
+            "function_url_auth_type": auth_type,
+        }]}
+        remaining = check_lambda_function_url_public(lambda_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"Lambda function {resource_id} still has a public Function URL (AuthType=NONE).")
+        return ("verified_fixed", [], [], f"Verified fixed: Lambda function {resource_id} no longer exposes an unauthenticated Function URL.")
+
+    if rule == "LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED":
+        lam = connection.client("lambda", region_name=region)
+        try:
+            cfg = lam.get_function_configuration(FunctionName=resource_id)
+            role_arn = cfg.get("Role") if isinstance(cfg, dict) else None
+            role_name = scanner._extract_iam_role_name(role_arn or "")
+            if not role_name:
+                raise ValueError("Could not extract Lambda execution role name")
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "get_function_configuration", **scanner._error(error)}],
+                f"Lambda execution role lookup failed for {resource_id}.",
+            )
+        iam = connection.client("iam")
+        overpriv, admin_policies, role_errors = scanner._inspect_lambda_execution_role(iam, role_name, {}, {})
+        if overpriv is None:
+            return (
+                "verification_incomplete",
+                [],
+                role_errors,
+                f"Could not inspect execution role '{role_name}' for Lambda function {resource_id}.",
+            )
+        lambda_data = {"status": "ok", "functions": [{
+            "name": resource_id,
+            "execution_role_name": role_name,
+            "execution_role_overprivileged": overpriv,
+            "overprivileged_policies": admin_policies,
+        }]}
+        remaining = check_lambda_execution_role_overprivileged(lambda_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, role_errors, f"Lambda function {resource_id} execution role '{role_name}' still grants administrative (*:*) permissions.")
+        return ("verified_fixed", [], [], f"Verified fixed: Lambda function {resource_id} execution role '{role_name}' no longer grants wildcard administrative permissions.")
+
+    if rule in ("EKS_AUDIT_LOGGING_DISABLED", "EKS_SECRETS_NOT_ENCRYPTED"):
+        client = connection.client("eks", region_name=region)
+        try:
+            resp = client.describe_cluster(name=resource_id)
+            cluster = resp.get("cluster") if isinstance(resp, dict) else None
+            if not isinstance(cluster, dict):
+                raise ValueError("Invalid EKS describe_cluster response")
+            if rule == "EKS_AUDIT_LOGGING_DISABLED":
+                logging_cfg = cluster.get("logging")
+                if not isinstance(logging_cfg, dict) or not isinstance(logging_cfg.get("clusterLogging"), list):
+                    raise ValueError("Incomplete EKS logging configuration")
+                enabled_types = sorted({
+                    str(t).strip()
+                    for entry in logging_cfg["clusterLogging"]
+                    if isinstance(entry, dict) and entry.get("enabled") is True
+                    for t in (entry.get("types") or [])
+                    if isinstance(t, str) and t.strip()
+                })
+                eks_data = {"status": "ok", "clusters": [{
+                    "name": resource_id,
+                    "enabled_log_types": enabled_types,
+                    "audit_logging_enabled": "audit" in enabled_types,
+                }]}
+                remaining = check_eks_audit_logging_disabled(eks_data, account_id=account_id, region=region)
+                if remaining:
+                    return ("still_vulnerable", remaining, [], f"EKS cluster {resource_id} still has control-plane audit logging disabled.")
+                return ("verified_fixed", [], [], f"Verified fixed: EKS cluster {resource_id} has control-plane audit logging enabled.")
+            enc_cfg = cluster.get("encryptionConfig")
+            if enc_cfg is None:
+                secrets_enc = False
+            elif isinstance(enc_cfg, list):
+                secrets_enc = any(
+                    isinstance(item, dict)
+                    and isinstance(item.get("resources"), list)
+                    and "secrets" in item["resources"]
+                    and isinstance(item.get("provider"), dict)
+                    and bool(str(item["provider"].get("keyArn") or "").strip())
+                    for item in enc_cfg
+                )
+            else:
+                raise ValueError("Invalid EKS encryptionConfig")
+            eks_data = {"status": "ok", "clusters": [{"name": resource_id, "secrets_encrypted": secrets_enc}]}
+            remaining = check_eks_secrets_not_encrypted(eks_data, account_id=account_id, region=region)
+            if remaining:
+                return ("still_vulnerable", remaining, [], f"EKS cluster {resource_id} still does not encrypt Kubernetes secrets with KMS.")
+            return ("verified_fixed", [], [], f"Verified fixed: EKS cluster {resource_id} encrypts Kubernetes secrets with KMS.")
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "describe_cluster", **scanner._error(error)}],
+                f"EKS cluster inspection failed for {resource_id}.",
+            )
+
+    if rule == "SECRETS_MANAGER_ROTATION_DISABLED":
+        client = connection.client("secretsmanager", region_name=region)
+        try:
+            resp = client.describe_secret(SecretId=resource_id)
+            if not isinstance(resp, dict):
+                raise ValueError("Invalid Secrets Manager describe_secret response")
+            raw_rot = resp.get("RotationEnabled")
+            if isinstance(raw_rot, bool):
+                rot_enabled = raw_rot
+            elif raw_rot is None:
+                rot_enabled = False
+            else:
+                raise ValueError("Invalid RotationEnabled value")
+        except Exception as error:
+            return (
+                "verification_incomplete",
+                [],
+                [{"operation": "describe_secret", **scanner._error(error)}],
+                f"Secrets Manager inspection failed for {resource_id}.",
+            )
+        sec_data = {"status": "ok", "secrets": [{"name": resource_id, "rotation_enabled": rot_enabled}]}
+        remaining = check_secrets_manager_rotation_disabled(sec_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, [], f"Secrets Manager secret {resource_id} still has automatic rotation disabled.")
+        return ("verified_fixed", [], [], f"Verified fixed: Secrets Manager secret {resource_id} has automatic rotation enabled.")
+
+    if rule == "GUARDDUTY_NOT_ENABLED":
+        gd_data = scanner.scan_guardduty(region=region)
+        remaining = check_guardduty_not_enabled(gd_data, account_id=account_id, region=region)
+        if remaining:
+            return ("still_vulnerable", remaining, gd_data.get("errors", []), f"GuardDuty is still not enabled in {region}.")
+        if gd_data.get("has_enabled_detector") is not True:
+            return ("verification_incomplete", [], gd_data.get("errors", []), f"GuardDuty enablement could not be confirmed in {region}.")
+        return ("verified_fixed", [], [], f"Verified fixed: AWS GuardDuty has an enabled detector in {region}.")
 
     return (
         "verification_incomplete",

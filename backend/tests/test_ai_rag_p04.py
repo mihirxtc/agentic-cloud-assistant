@@ -93,6 +93,8 @@ def _complete_scan_with_finding():
         "kms": {"status": "ok", "keys": [], "count": 0},
         "lambda": {"status": "ok", "functions": [], "count": 0},
         "eks": {"status": "ok", "clusters": [], "count": 0},
+        "secrets_manager": {"status": "ok", "secrets": [], "count": 0},
+        "guardduty": {"status": "ok", "detectors": [], "count": 0},
     }
 
 

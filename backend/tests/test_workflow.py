@@ -63,6 +63,8 @@ def workflow(environment, monkeypatch, workflow_password):
                 'list_keys': {'Keys': []},
                 'list_functions': {'Functions': []},
                 'list_clusters': {'clusters': []},
+                'list_secrets': {'SecretList': []},
+                'list_detectors': {'DetectorIds': ['det-workflow-1']},
             }
             return iter([values[operation]])
         return SimpleNamespace(paginate=pages)
@@ -82,6 +84,7 @@ def workflow(environment, monkeypatch, workflow_password):
     sdk.get_event_selectors.return_value = {'EventSelectors': [{
         'IncludeManagementEvents': True, 'ReadWriteType': 'All',
     }]}
+    sdk.get_detector.return_value = {'Status': 'ENABLED', 'FindingPublishingFrequency': 'SIX_HOURS'}
     sdk.describe_security_groups.side_effect = lambda **_: {'SecurityGroups': [deepcopy(group)]}
 
     def revoke(GroupId, IpPermissions):

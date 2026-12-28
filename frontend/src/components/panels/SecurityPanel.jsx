@@ -17,6 +17,8 @@ const DIRECT_FIX_RULES = new Set(['SSH_PORT_OPEN', 'RDP_PORT_OPEN', 'UNRESTRICTE
 
 const PLAYBOOK_FIX_MAP = {
   S3_BUCKET_PUBLIC: { id: 's3_harden_bucket', label: 'Review S3 Hardening Playbook' },
+  S3_BUCKET_UNENCRYPTED: { id: 's3_harden_bucket', label: 'Review S3 Hardening Playbook' },
+  S3_BUCKET_VERSIONING_DISABLED: { id: 's3_harden_bucket', label: 'Review S3 Hardening Playbook' },
   DEFAULT_VPC_IN_USE: { id: 'vpc_create_private_network', label: 'Review Private VPC Playbook' },
   KMS_KEY_ROTATION_DISABLED: { id: 'kms_enable_key_rotation', label: 'Review Enable KMS Rotation' },
   EBS_VOLUME_UNENCRYPTED: { id: 'ebs_enable_default_encryption', label: 'Review Enable EBS Default Encryption' },

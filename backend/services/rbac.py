@@ -65,6 +65,8 @@ TOOL_MIN_ROLE: dict[str, str] = {
     "scan_kms_keys": "viewer",
     "scan_lambda_functions": "viewer",
     "scan_eks_clusters": "viewer",
+    "scan_secrets_manager_secrets": "viewer",
+    "scan_guardduty_detectors": "viewer",
     "scan_sg_usage_tool": "viewer",
     "analyse_security_findings": "viewer",
     "run_security_analysis_with_summary": "viewer",

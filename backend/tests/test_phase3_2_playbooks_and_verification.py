@@ -47,7 +47,7 @@ def _make_connection(clients):
 def phase32_env(tmp_path, monkeypatch):
     store = ExecutionStore(tmp_path / "data", tmp_path / "legacy.json")
     store.initialize()
-    clients = {name: Mock() for name in ("ec2", "s3", "s3control", "iam", "rds", "cloudtrail", "kms", "lambda", "eks")}
+    clients = {name: Mock() for name in ("ec2", "s3", "s3control", "iam", "rds", "cloudtrail", "kms", "lambda", "eks", "secretsmanager", "guardduty")}
     conn = _make_connection(clients)
 
     monkeypatch.setattr("services.storage.get_execution_store", lambda: store)
@@ -77,6 +77,8 @@ def phase32_env(tmp_path, monkeypatch):
             "kms": {"status": "ok", "keys": [], "count": 0},
             "lambda": {"status": "ok", "functions": [], "count": 0},
             "eks": {"status": "ok", "clusters": [], "count": 0},
+            "secrets_manager": {"status": "ok", "secrets": [], "count": 0},
+            "guardduty": {"status": "ok", "detectors": [], "count": 0, "has_enabled_detector": True},
         },
     )
     return SimpleNamespace(store=store, clients=clients, conn=conn, scan_id=scan_id, tmp_path=tmp_path)

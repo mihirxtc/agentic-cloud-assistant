@@ -37,6 +37,8 @@ PRUNABLE_READ_OPERATIONS = frozenset({
     'scan_kms_keys',
     'scan_lambda_functions',
     'scan_eks_clusters',
+    'scan_secrets_manager_secrets',
+    'scan_guardduty_detectors',
     'scan_sg_usage_tool',
     'run_security_analysis_with_summary',
     'estimate_costs',

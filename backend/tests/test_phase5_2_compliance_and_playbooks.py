@@ -79,6 +79,17 @@ def _clean_services():
             "clusters": [{"name": "eks-1", "public_endpoint_unrestricted": False}],
             "count": 1,
         },
+        "secrets_manager": {
+            "status": "ok",
+            "secrets": [{"name": "db-pass", "rotation_enabled": True}],
+            "count": 1,
+        },
+        "guardduty": {
+            "status": "ok",
+            "detectors": [{"id": "det-1", "status": "ENABLED"}],
+            "count": 1,
+            "has_enabled_detector": True,
+        },
     }
 
 
@@ -107,7 +118,7 @@ def _make_connection(clients):
 def phase52_env(tmp_path, monkeypatch):
     store = ExecutionStore(tmp_path / "data", tmp_path / "legacy.json")
     store.initialize()
-    clients = {name: Mock() for name in ("ec2", "s3", "s3control", "iam", "rds", "cloudtrail", "kms", "lambda", "eks")}
+    clients = {name: Mock() for name in ("ec2", "s3", "s3control", "iam", "rds", "cloudtrail", "kms", "lambda", "eks", "secretsmanager", "guardduty")}
     conn = _make_connection(clients)
 
     monkeypatch.setattr("services.storage.get_execution_store", lambda: store)
@@ -129,11 +140,11 @@ def phase52_env(tmp_path, monkeypatch):
 
 def test_all_twenty_rules_mapped_to_compliance_controls():
     assert set(compliance.RULE_COMPLIANCE_MAP) == set(RULE_WEIGHTS)
-    assert len(compliance.RULE_COMPLIANCE_MAP) == 20
+    assert len(compliance.RULE_COMPLIANCE_MAP) == 28
 
     catalog = compliance.get_compliance_catalog()
     assert set(catalog["frameworks"]) == {"CIS_AWS_3_0", "SOC2"}
-    assert catalog["mapped_rule_count"] == 20
+    assert catalog["mapped_rule_count"] == 28
     for rule in RULE_WEIGHTS:
         controls = compliance.controls_for_rule(rule)
         assert controls, f"Rule {rule} must have at least one compliance control"
@@ -208,7 +219,7 @@ def test_evidence_report_surfaces_compliance_rollup_and_dynamic_scope(phase52_en
     scan_id = phase52_env.store.record_scan(phase52_env.conn.identity, scan_data)
     report = evidence_report.build_evidence_report(phase52_env.store, before_scan_id=scan_id)
     before = report["before_scan"]
-    assert "11 AWS services and 20 built-in check families" in before["coverage_statement"]
+    assert "13 AWS services and 28 built-in check families" in before["coverage_statement"]
     assert before["compliance"]["frameworks"]["CIS_AWS_3_0"]["failed"] == 1
     assert before["confirmed_findings"][0]["compliance"]
     md = evidence_report.render_markdown_report(report)

@@ -332,6 +332,8 @@ def test_scheduled_scan_opt_in_deduplication_and_signed_webhook_notifications(en
         "kms": {"status": "ok", "keys": []},
         "lambda": {"status": "ok", "functions": []},
         "eks": {"status": "ok", "clusters": []},
+        "secrets_manager": {"status": "ok", "secrets": []},
+        "guardduty": {"status": "ok", "detectors": []},
     }
 
     job_record = queue.get(enqueued[0]["job_id"])

@@ -3,6 +3,7 @@ import concurrent.futures
 from functools import partial, wraps
 from datetime import datetime, timezone
 import json
+from urllib.parse import unquote
 
 from services.aws_connection import get_connection
 from botocore.exceptions import ClientError
@@ -112,6 +113,53 @@ def scan_s3() -> dict:
                 detail_errors.append({"operation": "get_bucket_policy_status", **_error(error)})
         except Exception as error:
             detail_errors.append({"operation": "get_bucket_policy_status", **_error(error)})
+        encryption_enabled = None
+        encryption_algorithm = None
+        try:
+            enc_resp = client.get_bucket_encryption(Bucket=name)
+            rules = (
+                (enc_resp.get("ServerSideEncryptionConfiguration") or {}).get("Rules")
+                if isinstance(enc_resp, dict)
+                else None
+            )
+            if not isinstance(rules, list):
+                raise ValueError("Invalid S3 get_bucket_encryption response")
+            algos = [
+                (r.get("ApplyServerSideEncryptionByDefault") or {}).get("SSEAlgorithm")
+                for r in rules
+                if isinstance(r, dict)
+            ]
+            valid_algos = [a.strip() for a in algos if isinstance(a, str) and a.strip()]
+            encryption_enabled = bool(valid_algos)
+            encryption_algorithm = valid_algos[0] if valid_algos else None
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") in (
+                "ServerSideEncryptionConfigurationNotFoundError",
+                "NoSuchServerSideEncryptionConfiguration",
+            ):
+                encryption_enabled = False
+                encryption_algorithm = None
+            else:
+                detail_errors.append({"operation": "get_bucket_encryption", **_error(error)})
+        except Exception as error:
+            detail_errors.append({"operation": "get_bucket_encryption", **_error(error)})
+        versioning_enabled = None
+        versioning_status = None
+        try:
+            ver_resp = client.get_bucket_versioning(Bucket=name)
+            if not isinstance(ver_resp, dict):
+                raise ValueError("Invalid S3 get_bucket_versioning response")
+            raw_status = ver_resp.get("Status")
+            if raw_status is None or raw_status == "":
+                versioning_status = "Disabled"
+                versioning_enabled = False
+            elif isinstance(raw_status, str):
+                versioning_status = raw_status
+                versioning_enabled = raw_status == "Enabled"
+            else:
+                raise ValueError("Invalid S3 get_bucket_versioning Status")
+        except Exception as error:
+            detail_errors.append({"operation": "get_bucket_versioning", **_error(error)})
         ignore_acl = _effective_flag(block, account_block, "IgnorePublicAcls")
         restrict_policy = _effective_flag(block, account_block, "RestrictPublicBuckets")
         acl_exposed = False if ignore_acl is True or acl_public is False else True if ignore_acl is False and acl_public is True else None
@@ -124,10 +172,14 @@ def scan_s3() -> dict:
                         "is_public": is_public, "block_public_access": all_blocked,
                         "acl_public": acl_public, "policy_public": policy_public,
                         "public_access_status": "unknown" if is_public is None else "public" if is_public else "not_public",
+                        "encryption_enabled": encryption_enabled,
+                        "encryption_algorithm": encryption_algorithm,
+                        "versioning_enabled": versioning_enabled,
+                        "versioning_status": versioning_status,
                         "errors": detail_errors, "coverage": "partial" if detail_errors or account_error else "complete"})
         errors.extend({"resource_id": name, **error} for error in detail_errors)
     result = _result("buckets", buckets, errors, inventory_complete)
-    result["scope"] = "Bucket ACLs/policies and bucket/account public-access blocks only. Object ACLs, access points and organization controls are not assessed; public grants do not prove anonymous object readability."
+    result["scope"] = "Bucket ACLs/policies, bucket/account public-access blocks, default encryption, and versioning status. Object ACLs, access points and organization controls are not assessed; public grants do not prove anonymous object readability."
     return result
 
 
@@ -702,18 +754,142 @@ def _lambda_policy_public_statements(policy_raw: str) -> list:
     return public_stmts
 
 
+def _extract_iam_role_name(role_arn: str) -> str | None:
+    if not isinstance(role_arn, str) or ":role/" not in role_arn:
+        return None
+    suffix = role_arn.split(":role/", 1)[1].strip()
+    if not suffix:
+        return None
+    name = suffix.rsplit("/", 1)[-1].strip()
+    return name or None
+
+
+def _policy_doc_is_admin(policy_doc) -> bool:
+    """Return True if an IAM policy document grants unrestricted Allow Action:* on Resource:*."""
+    if isinstance(policy_doc, str):
+        text = unquote(policy_doc).strip()
+        if not text:
+            raise ValueError("Empty IAM policy document")
+        doc = json.loads(text)
+    elif isinstance(policy_doc, dict):
+        doc = policy_doc
+    else:
+        raise ValueError("Invalid IAM policy document")
+    if not isinstance(doc, dict):
+        raise ValueError("Invalid IAM policy document")
+    raw_stmts = doc.get("Statement")
+    if isinstance(raw_stmts, dict):
+        stmts = [raw_stmts]
+    elif isinstance(raw_stmts, list):
+        stmts = raw_stmts
+    else:
+        raise ValueError("Invalid IAM policy Statement field")
+    for stmt in stmts:
+        if not isinstance(stmt, dict):
+            continue
+        if stmt.get("Effect") != "Allow":
+            continue
+        if "NotAction" in stmt or "NotResource" in stmt:
+            continue
+        actions = stmt.get("Action")
+        resources = stmt.get("Resource")
+        action_list = [actions] if isinstance(actions, str) else actions if isinstance(actions, list) else []
+        resource_list = [resources] if isinstance(resources, str) else resources if isinstance(resources, list) else []
+        has_wild_action = any(isinstance(a, str) and a.strip() in ("*", "*:*") for a in action_list)
+        has_wild_resource = any(isinstance(r, str) and r.strip() == "*" for r in resource_list)
+        if has_wild_action and has_wild_resource and not _statement_has_restricting_condition(stmt.get("Condition")):
+            return True
+    return False
+
+
+def _inspect_lambda_execution_role(iam_client, role_name: str, role_cache: dict, policy_doc_cache: dict):
+    """Inspect attached and inline policies on a Lambda execution role (cached per role)."""
+    if role_name in role_cache:
+        return role_cache[role_name]
+
+    role_errors = []
+    admin_policies = []
+
+    attached, att_errors = _pages(iam_client, "list_attached_role_policies", "AttachedPolicies", RoleName=role_name)
+    role_errors.extend(att_errors)
+    for pol in attached:
+        if not isinstance(pol, dict):
+            continue
+        pol_arn = str(pol.get("PolicyArn") or "").strip()
+        pol_name = str(pol.get("PolicyName") or pol_arn or "unknown")
+        if not pol_arn:
+            continue
+        if pol_arn.endswith(":policy/AdministratorAccess"):
+            admin_policies.append(pol_name)
+            continue
+        if pol_arn in policy_doc_cache:
+            is_admin, cached_err = policy_doc_cache[pol_arn]
+            if cached_err:
+                role_errors.append(cached_err)
+            elif is_admin:
+                admin_policies.append(pol_name)
+            continue
+        try:
+            pol_resp = iam_client.get_policy(PolicyArn=pol_arn)
+            pol_meta = pol_resp.get("Policy") if isinstance(pol_resp, dict) else None
+            ver_id = pol_meta.get("DefaultVersionId") if isinstance(pol_meta, dict) else None
+            if not isinstance(ver_id, str) or not ver_id.strip():
+                raise ValueError("Invalid IAM get_policy response")
+            ver_resp = iam_client.get_policy_version(PolicyArn=pol_arn, VersionId=ver_id)
+            ver_meta = ver_resp.get("PolicyVersion") if isinstance(ver_resp, dict) else None
+            doc = ver_meta.get("Document") if isinstance(ver_meta, dict) else None
+            is_admin = _policy_doc_is_admin(doc)
+            policy_doc_cache[pol_arn] = (is_admin, None)
+            if is_admin:
+                admin_policies.append(pol_name)
+        except Exception as error:
+            err = {"operation": "get_policy_version", **_error(error)}
+            policy_doc_cache[pol_arn] = (None, err)
+            role_errors.append(err)
+
+    inline_names, inline_errors = _pages(iam_client, "list_role_policies", "PolicyNames", RoleName=role_name)
+    role_errors.extend(inline_errors)
+    for pol_name in inline_names:
+        if not isinstance(pol_name, str) or not pol_name.strip():
+            continue
+        try:
+            inline_resp = iam_client.get_role_policy(RoleName=role_name, PolicyName=pol_name)
+            doc = inline_resp.get("PolicyDocument") if isinstance(inline_resp, dict) else None
+            if _policy_doc_is_admin(doc):
+                admin_policies.append(f"inline:{pol_name}")
+        except Exception as error:
+            role_errors.append({"operation": "get_role_policy", **_error(error)})
+
+    if admin_policies:
+        overprivileged = True
+    elif role_errors:
+        overprivileged = None
+    else:
+        overprivileged = False
+
+    outcome = (overprivileged, sorted(set(admin_policies)), role_errors)
+    role_cache[role_name] = outcome
+    return outcome
+
+
 @_scan("functions")
 def scan_lambda(region: str = "") -> dict:
-    """Inspect Lambda functions for public resource policies and deprecated runtimes."""
-    client = get_connection(region).client("lambda", region_name=region)
+    """Inspect Lambda functions for public policies, function URLs, execution roles, and deprecated runtimes."""
+    connection = get_connection(region)
+    client = connection.client("lambda", region_name=region)
     raw_fns, errors = _pages(client, "list_functions", "Functions")
     inventory_complete = not errors
+    iam_client = None
+    role_cache = {}
+    policy_doc_cache = {}
     functions = []
     for fn in raw_fns:
         name = fn.get("FunctionName", "")
         arn = fn.get("FunctionArn", "")
         package_type = fn.get("PackageType") or "Zip"
         runtime = fn.get("Runtime") or ""
+        role_arn = fn.get("Role", "")
+        role_name = _extract_iam_role_name(role_arn)
         fn_errors = []
         has_public_policy = None
         public_statements = []
@@ -730,17 +906,63 @@ def scan_lambda(region: str = "") -> dict:
                 fn_errors.append({"operation": "get_policy", **_error(error)})
         except Exception as error:
             fn_errors.append({"operation": "get_policy", **_error(error)})
+
+        function_url = None
+        function_url_auth_type = None
+        has_public_function_url = None
+        try:
+            url_resp = client.get_function_url_config(FunctionName=name)
+            if not isinstance(url_resp, dict):
+                raise ValueError("Invalid Lambda get_function_url_config response")
+            auth_type = url_resp.get("AuthType")
+            if not isinstance(auth_type, str) or not auth_type.strip():
+                raise ValueError("Invalid Lambda Function URL AuthType")
+            function_url_auth_type = auth_type.strip()
+            function_url = url_resp.get("FunctionUrl") or None
+            has_public_function_url = function_url_auth_type.upper() == "NONE"
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+                function_url = None
+                function_url_auth_type = None
+                has_public_function_url = False
+            else:
+                fn_errors.append({"operation": "get_function_url_config", **_error(error)})
+        except Exception as error:
+            fn_errors.append({"operation": "get_function_url_config", **_error(error)})
+
+        execution_role_overprivileged = None
+        overprivileged_policies = []
+        if role_name:
+            if iam_client is None:
+                iam_client = connection.client("iam")
+            execution_role_overprivileged, overprivileged_policies, role_errors = _inspect_lambda_execution_role(
+                iam_client, role_name, role_cache, policy_doc_cache
+            )
+            fn_errors.extend(role_errors)
+        elif role_arn:
+            fn_errors.append({
+                "operation": "inspect_execution_role",
+                "code": "InvalidRoleArn",
+                "message": "AWS inspection failed; check permissions and retry.",
+            })
+
         functions.append({
             "name": name,
             "id": name,
             "arn": arn,
             "package_type": package_type,
             "runtime": runtime,
-            "role": fn.get("Role", ""),
+            "role": role_arn,
+            "execution_role_name": role_name,
             "last_modified": fn.get("LastModified", ""),
             "vpc_id": (fn.get("VpcConfig") or {}).get("VpcId") or None,
             "has_public_policy": has_public_policy,
             "public_statements": public_statements,
+            "function_url": function_url,
+            "function_url_auth_type": function_url_auth_type,
+            "has_public_function_url": has_public_function_url,
+            "execution_role_overprivileged": execution_role_overprivileged,
+            "overprivileged_policies": overprivileged_policies,
             "errors": fn_errors,
             "coverage": "partial" if fn_errors else "complete",
         })
@@ -748,15 +970,15 @@ def scan_lambda(region: str = "") -> dict:
 
     result = _result("functions", functions, errors, inventory_complete)
     result["scope"] = (
-        "Lambda functions in the selected region. Resource-based policy public exposure and "
-        "deprecated managed runtimes are assessed; execution role IAM policies and function URLs are not assessed."
+        "Lambda functions in the selected region. Resource-based policy exposure, Function URL AuthType, "
+        "overly permissive (*:*) execution role policies, and deprecated managed runtimes are assessed."
     )
     return result
 
 
 @_scan("clusters")
 def scan_eks(region: str = "") -> dict:
-    """Inspect EKS clusters for unrestricted public Kubernetes API endpoints."""
+    """Inspect EKS clusters for public endpoints, control-plane audit logging, and secrets encryption."""
     client = get_connection(region).client("eks", region_name=region)
     raw_names, errors = _pages(client, "list_clusters", "clusters")
     inventory_complete = not errors
@@ -771,6 +993,9 @@ def scan_eks(region: str = "") -> dict:
         endpoint_private = None
         public_cidrs = None
         public_endpoint_unrestricted = None
+        enabled_log_types = None
+        audit_logging_enabled = None
+        secrets_encrypted = None
         try:
             resp = client.describe_cluster(name=name)
             cluster = resp.get("cluster") if isinstance(resp, dict) else None
@@ -793,6 +1018,35 @@ def scan_eks(region: str = "") -> dict:
                 public_endpoint_unrestricted = False
             elif endpoint_public is True and public_cidrs is not None:
                 public_endpoint_unrestricted = any(c in ("0.0.0.0/0", "::/0") for c in public_cidrs)
+
+            logging_cfg = cluster.get("logging")
+            if isinstance(logging_cfg, dict) and isinstance(logging_cfg.get("clusterLogging"), list):
+                collected = []
+                valid_entries = True
+                for entry in logging_cfg["clusterLogging"]:
+                    if not isinstance(entry, dict) or not isinstance(entry.get("enabled"), bool):
+                        valid_entries = False
+                        break
+                    if entry["enabled"]:
+                        types = entry.get("types")
+                        if isinstance(types, list):
+                            collected.extend(str(t).strip() for t in types if isinstance(t, str) and t.strip())
+                if valid_entries:
+                    enabled_log_types = sorted(set(collected))
+                    audit_logging_enabled = "audit" in enabled_log_types
+
+            enc_cfg = cluster.get("encryptionConfig")
+            if enc_cfg is None:
+                secrets_encrypted = False
+            elif isinstance(enc_cfg, list):
+                secrets_encrypted = any(
+                    isinstance(item, dict)
+                    and isinstance(item.get("resources"), list)
+                    and "secrets" in item["resources"]
+                    and isinstance(item.get("provider"), dict)
+                    and bool(str(item["provider"].get("keyArn") or "").strip())
+                    for item in enc_cfg
+                )
         except Exception as error:
             cluster_errors.append({"operation": "describe_cluster", **_error(error)})
         clusters.append({
@@ -806,6 +1060,9 @@ def scan_eks(region: str = "") -> dict:
             "endpoint_private_access": endpoint_private,
             "public_access_cidrs": public_cidrs,
             "public_endpoint_unrestricted": public_endpoint_unrestricted,
+            "enabled_log_types": enabled_log_types,
+            "audit_logging_enabled": audit_logging_enabled,
+            "secrets_encrypted": secrets_encrypted,
             "errors": cluster_errors,
             "coverage": "partial" if cluster_errors else "complete",
         })
@@ -813,8 +1070,101 @@ def scan_eks(region: str = "") -> dict:
 
     result = _result("clusters", clusters, errors, inventory_complete)
     result["scope"] = (
-        "EKS clusters in the selected region. Kubernetes API endpoint public CIDR exposure is assessed; "
+        "EKS clusters in the selected region. Kubernetes API endpoint public CIDR exposure, "
+        "control-plane audit logging, and secrets KMS envelope encryption are assessed; "
         "node groups, Kubernetes RBAC, and pod security are not assessed."
+    )
+    return result
+
+
+@_scan("secrets")
+def scan_secrets_manager(region: str = "") -> dict:
+    """Inspect Secrets Manager secret metadata (rotation status only; never reads secret values)."""
+    client = get_connection(region).client("secretsmanager", region_name=region)
+    raw_secrets, errors = _pages(client, "list_secrets", "SecretList")
+    inventory_complete = not errors
+    secrets = []
+    for item in raw_secrets:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("Name", "")
+        raw_rot = item.get("RotationEnabled")
+        if isinstance(raw_rot, bool):
+            rotation_enabled = raw_rot
+        elif raw_rot is None:
+            rotation_enabled = False
+        else:
+            rotation_enabled = None
+        rot_rules = item.get("RotationRules") if isinstance(item.get("RotationRules"), dict) else {}
+        secrets.append({
+            "id": name,
+            "name": name,
+            "arn": item.get("ARN", ""),
+            "kms_key_id": item.get("KmsKeyId"),
+            "rotation_enabled": rotation_enabled,
+            "rotation_rules_days": rot_rules.get("AutomaticallyAfterDays"),
+            "last_rotated_date": str(item["LastRotatedDate"]) if item.get("LastRotatedDate") else None,
+            "last_changed_date": str(item["LastChangedDate"]) if item.get("LastChangedDate") else None,
+            "created_date": str(item["CreatedDate"]) if item.get("CreatedDate") else None,
+        })
+    result = _result("secrets", secrets, errors, inventory_complete)
+    result["scope"] = (
+        "Secrets Manager secret metadata in the selected region (automatic rotation status only; "
+        "secret values are never read or logged)."
+    )
+    return result
+
+
+@_scan("detectors")
+def scan_guardduty(region: str = "") -> dict:
+    """Inspect GuardDuty detector enablement status in the selected region."""
+    client = get_connection(region).client("guardduty", region_name=region)
+    raw_ids, errors = _pages(client, "list_detectors", "DetectorIds")
+    inventory_complete = not errors
+    detectors = []
+    for detector_id in raw_ids:
+        det_id = str(detector_id or "")
+        det_errors = []
+        det_status = None
+        frequency = None
+        created_at = None
+        updated_at = None
+        try:
+            resp = client.get_detector(DetectorId=det_id)
+            if not isinstance(resp, dict):
+                raise ValueError("Invalid GuardDuty get_detector response")
+            raw_status = resp.get("Status")
+            if not isinstance(raw_status, str) or raw_status.upper() not in ("ENABLED", "DISABLED"):
+                raise ValueError("Invalid GuardDuty detector Status")
+            det_status = raw_status.upper()
+            frequency = resp.get("FindingPublishingFrequency")
+            created_at = resp.get("CreatedAt")
+            updated_at = resp.get("UpdatedAt")
+        except Exception as error:
+            det_errors.append({"operation": "get_detector", **_error(error)})
+        detectors.append({
+            "id": det_id,
+            "status": det_status,
+            "finding_publishing_frequency": frequency,
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "errors": det_errors,
+            "coverage": "partial" if det_errors else "complete",
+        })
+        errors.extend({"resource_id": det_id or "unknown", **error} for error in det_errors)
+
+    if any(d["status"] == "ENABLED" for d in detectors):
+        has_enabled_detector = True
+    elif not inventory_complete or any(d["status"] is None for d in detectors):
+        has_enabled_detector = None
+    else:
+        has_enabled_detector = False
+
+    result = _result("detectors", detectors, errors, inventory_complete)
+    result["has_enabled_detector"] = has_enabled_detector
+    result["scope"] = (
+        "GuardDuty detector enablement status in the selected region "
+        "(does not ingest individual GuardDuty threat findings)."
     )
     return result
 

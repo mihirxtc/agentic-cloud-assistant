@@ -18,6 +18,8 @@ const TILE_COLORS = {
   KMS: '#facc15',
   Lambda: '#2dd4bf',
   EKS: '#818cf8',
+  Secrets: '#fb7185',
+  GuardDuty: '#34d399',
 }
 
 export default function InfrastructurePanel({ data, loading, onScan, lastRefresh }) {
@@ -54,7 +56,7 @@ export default function InfrastructurePanel({ data, loading, onScan, lastRefresh
         {loading && (
           <div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(136px, 1fr))', gap: 10 }}>
-              {[0,1,2,3,4,5,6,7,8,9,10].map((i) => <div key={i} className="aca-skel" style={{ height: 82 }} />)}
+              {[0,1,2,3,4,5,6,7,8,9,10,11,12].map((i) => <div key={i} className="aca-skel" style={{ height: 82 }} />)}
             </div>
             <div className="aca-skel" style={{ height: 160, marginTop: 12 }} />
           </div>

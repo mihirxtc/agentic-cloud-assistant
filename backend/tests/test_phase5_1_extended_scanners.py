@@ -52,7 +52,7 @@ def _paginate(client, mapping):
 
 @pytest.fixture
 def mock_clients(monkeypatch):
-    clients = {name: Mock() for name in ("kms", "lambda", "eks", "rds", "cloudtrail")}
+    clients = {name: Mock() for name in ("kms", "lambda", "eks", "rds", "cloudtrail", "iam")}
     conn = SimpleNamespace(
         account_id=ACCOUNT,
         region=REGION,
@@ -81,6 +81,7 @@ def _base_complete_scan():
     scan["rds"]["cluster_snapshots_inventory_complete"] = True
     scan["cloudtrail"]["has_active_multi_region_trail"] = True
     scan["cloudtrail"]["has_active_management_event_trail"] = True
+    scan["guardduty"]["has_enabled_detector"] = True
     return scan
 
 
@@ -145,15 +146,22 @@ def test_scan_kms_rotation_scope_and_partial_denial(mock_clients):
 
 def test_scan_lambda_policies_conditions_and_runtimes(mock_clients):
     lam = mock_clients["lambda"]
+    iam = mock_clients["iam"]
+    role_arn = f"arn:aws:iam::{ACCOUNT}:role/service-role/lambda-basic"
     _paginate(lam, {
         "list_functions": [{"Functions": [
-            {"FunctionName": "fn-public", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-public", "Runtime": "python3.8", "PackageType": "Zip"},
-            {"FunctionName": "fn-scoped", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-scoped", "Runtime": "python3.12", "PackageType": "Zip"},
-            {"FunctionName": "fn-nopolicy", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-nopolicy", "Runtime": "nodejs22.x", "PackageType": "Zip"},
-            {"FunctionName": "fn-image", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-image", "PackageType": "Image"},
-            {"FunctionName": "fn-denied", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-denied", "Runtime": "python3.12", "PackageType": "Zip"},
+            {"FunctionName": "fn-public", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-public", "Runtime": "python3.8", "PackageType": "Zip", "Role": role_arn},
+            {"FunctionName": "fn-scoped", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-scoped", "Runtime": "python3.12", "PackageType": "Zip", "Role": role_arn},
+            {"FunctionName": "fn-nopolicy", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-nopolicy", "Runtime": "nodejs22.x", "PackageType": "Zip", "Role": role_arn},
+            {"FunctionName": "fn-image", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-image", "PackageType": "Image", "Role": role_arn},
+            {"FunctionName": "fn-denied", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-denied", "Runtime": "python3.12", "PackageType": "Zip", "Role": role_arn},
         ]}],
     })
+    _paginate(iam, {
+        "list_attached_role_policies": lambda **kw: iter([{"AttachedPolicies": []}]),
+        "list_role_policies": lambda **kw: iter([{"PolicyNames": []}]),
+    })
+    lam.get_function_url_config.side_effect = _denied("ResourceNotFoundException", "GetFunctionUrlConfig")
 
     def get_policy(FunctionName):
         if FunctionName == "fn-public":
@@ -214,6 +222,8 @@ def test_scan_eks_public_restricted_private_and_denied(mock_clients):
             "version": "1.31",
             "status": "ACTIVE",
             "resourcesVpcConfig": cfgs[name],
+            "logging": {"clusterLogging": [{"types": ["audit"], "enabled": True}]},
+            "encryptionConfig": [{"resources": ["secrets"], "provider": {"keyArn": f"arn:aws:kms:{REGION}:{ACCOUNT}:key/eks-k1"}}],
         }}
 
     eks.describe_cluster.side_effect = describe_cluster

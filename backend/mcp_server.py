@@ -39,11 +39,13 @@ from services.aws_scanner import (
     scan_ebs,
     scan_ec2,
     scan_eks,
+    scan_guardduty,
     scan_iam,
     scan_kms,
     scan_lambda,
     scan_rds,
     scan_s3,
+    scan_secrets_manager,
     scan_security_groups,
     scan_vpc,
     scan_existing_infra_for_context,
@@ -123,6 +125,8 @@ _SCAN_SERVICES = (
     "kms",
     "lambda",
     "eks",
+    "secrets_manager",
+    "guardduty",
 )
 
 
@@ -142,6 +146,8 @@ def _collect_scan(region=""):
         ("kms", lambda: scan_kms(region=connection.region)),
         ("lambda", lambda: scan_lambda(region=connection.region)),
         ("eks", lambda: scan_eks(region=connection.region)),
+        ("secrets_manager", lambda: scan_secrets_manager(region=connection.region)),
+        ("guardduty", lambda: scan_guardduty(region=connection.region)),
     ):
         progress('Scanning ' + name.replace('_', ' '))
         services[name] = scan()
@@ -177,7 +183,7 @@ def health_check() -> dict:
 @aws_operation('region')
 @durable
 def full_aws_scan(region: str = "", expected_account_id: str = "") -> dict:
-    """Run all eleven AWS service scans and return combined infrastructure data."""
+    """Run all thirteen AWS service scans and return combined infrastructure data."""
     return _collect_scan(region)
 
 
@@ -272,8 +278,24 @@ def scan_lambda_functions(region: str = "", expected_account_id: str = "") -> di
 @aws_operation('region')
 @durable
 def scan_eks_clusters(region: str = "", expected_account_id: str = "") -> dict:
-    """Scan EKS clusters for unrestricted public Kubernetes API endpoints."""
+    """Scan EKS clusters for public endpoints, audit logging, and secrets encryption."""
     return scan_eks(region=region)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def scan_secrets_manager_secrets(region: str = "", expected_account_id: str = "") -> dict:
+    """Scan Secrets Manager secret metadata for automatic rotation status (never reads secret values)."""
+    return scan_secrets_manager(region=region)
+
+
+@mcp.tool()
+@aws_operation('region')
+@durable
+def scan_guardduty_detectors(region: str = "", expected_account_id: str = "") -> dict:
+    """Scan GuardDuty detector enablement status in the selected AWS region."""
+    return scan_guardduty(region=region)
 
 
 @mcp.tool()
@@ -290,7 +312,7 @@ def scan_sg_usage_tool(
 
 @mcp.tool()
 def analyse_security_findings(scan_data: dict) -> dict:
-    """Run 20 built-in security rules against raw AWS scan data."""
+    """Run 28 built-in security rules against raw AWS scan data."""
     return assessment(scan_data, finding_states=get_execution_store().active_finding_states_map())
 
 
