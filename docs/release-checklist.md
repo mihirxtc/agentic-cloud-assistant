@@ -124,7 +124,7 @@ git push origin v1.0.0
   - RDS & Aurora (`RDS_INSTANCE_PUBLIC`, `RDS_SNAPSHOT_PUBLIC` for manual DB snapshots, `RDS_CLUSTER_SNAPSHOT_PUBLIC` for manual Aurora DB cluster snapshots)
   - CloudTrail (`CLOUDTRAIL_NOT_MULTI_REGION` inspecting active multi-region trails, `CLOUDTRAIL_MANAGEMENT_EVENTS_INCOMPLETE` inspecting legacy and advanced management event selectors)
   - KMS (`KMS_KEY_ROTATION_DISABLED` on enabled customer-managed symmetric `AWS_KMS` keys)
-  - Lambda (`LAMBDA_PUBLIC_POLICY` inspecting wildcard resource policies without tenant/network conditions, `LAMBDA_FUNCTION_URL_PUBLIC` inspecting `AuthType=NONE` Function URLs, `LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED` inspecting attached/inline `*:*` administrative execution role policies, `LAMBDA_RUNTIME_DEPRECATED` for EOL managed runtimes)
+  - Lambda (`LAMBDA_PUBLIC_POLICY` inspecting wildcard resource policies without tenant/network conditions, `LAMBDA_FUNCTION_URL_PUBLIC` inspecting `AuthType=NONE` Function URLs on `$LATEST` and aliases, `LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED` inspecting attached/inline `*:*` administrative execution role policies, `LAMBDA_RUNTIME_DEPRECATED` for EOL managed runtimes)
   - EKS (`EKS_PUBLIC_ENDPOINT_UNRESTRICTED` inspecting `endpointPublicAccess` + `0.0.0.0/0` or `::/0` `publicAccessCidrs`, `EKS_AUDIT_LOGGING_DISABLED` inspecting control-plane `audit` logging, `EKS_SECRETS_NOT_ENCRYPTED` inspecting KMS `encryptionConfig` for `secrets`)
   - Secrets Manager (`SECRETS_MANAGER_ROTATION_DISABLED` inspecting secret metadata rotation status only; never calls `GetSecretValue`)
   - GuardDuty (`GUARDDUTY_NOT_ENABLED` inspecting active enabled detectors in the selected region)

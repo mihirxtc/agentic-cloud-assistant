@@ -163,6 +163,23 @@ def test_scan_s3_encryption_and_versioning_states_and_partial_denial(mock_client
 def test_scan_lambda_function_urls_and_execution_roles(mock_clients):
     lam = mock_clients["lambda"]
     iam = mock_clients["iam"]
+    def list_url_configs(FunctionName):
+        if FunctionName == "fn-open-url-admin":
+            return iter([{"FunctionUrlConfigs": [{
+                "FunctionUrl": "https://abc.lambda-url.eu-west-1.on.aws/",
+                "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-open-url-admin",
+                "AuthType": "NONE",
+            }]}])
+        if FunctionName == "fn-iam-url-inline-admin":
+            return iter([{"FunctionUrlConfigs": [{
+                "FunctionUrl": "https://def.lambda-url.eu-west-1.on.aws/",
+                "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-iam-url-inline-admin",
+                "AuthType": "AWS_IAM",
+            }]}])
+        if FunctionName == "fn-least-priv":
+            raise _denied("ResourceNotFoundException", "ListFunctionUrlConfigs")
+        raise _denied("AccessDeniedException", "ListFunctionUrlConfigs")
+
     _paginate(lam, {
         "list_functions": [{"Functions": [
             {
@@ -194,19 +211,9 @@ def test_scan_lambda_function_urls_and_execution_roles(mock_clients):
                 "Role": f"arn:aws:iam::{ACCOUNT}:role/denied-role",
             },
         ]}],
+        "list_function_url_configs": list_url_configs,
     })
     lam.get_policy.side_effect = _denied("ResourceNotFoundException", "GetPolicy")
-
-    def get_url(FunctionName):
-        if FunctionName == "fn-open-url-admin":
-            return {"FunctionUrl": "https://abc.lambda-url.eu-west-1.on.aws/", "AuthType": "NONE"}
-        if FunctionName == "fn-iam-url-inline-admin":
-            return {"FunctionUrl": "https://def.lambda-url.eu-west-1.on.aws/", "AuthType": "AWS_IAM"}
-        if FunctionName == "fn-least-priv":
-            raise _denied("ResourceNotFoundException", "GetFunctionUrlConfig")
-        raise _denied("AccessDeniedException", "GetFunctionUrlConfig")
-
-    lam.get_function_url_config.side_effect = get_url
 
     def list_attached(RoleName):
         if RoleName == "admin-role":
@@ -253,6 +260,7 @@ def test_scan_lambda_function_urls_and_execution_roles(mock_clients):
     by_name = {f["name"]: f for f in res["functions"]}
 
     assert by_name["fn-open-url-admin"]["has_public_function_url"] is True
+    assert by_name["fn-open-url-admin"]["function_url_qualifiers"] == ["$LATEST"]
     assert by_name["fn-open-url-admin"]["execution_role_overprivileged"] is True
     assert "AdministratorAccess" in by_name["fn-open-url-admin"]["overprivileged_policies"]
 
@@ -266,6 +274,88 @@ def test_scan_lambda_function_urls_and_execution_roles(mock_clients):
     assert by_name["fn-denied"]["has_public_function_url"] is None
     assert by_name["fn-denied"]["execution_role_overprivileged"] is None
     assert "sensitive-sdk-detail" not in str(res)
+
+
+def test_scan_lambda_alias_function_url_public_without_latest(mock_clients):
+    """A public alias Function URL must be detected even when $LATEST has no URL."""
+    lam = mock_clients["lambda"]
+    iam = mock_clients["iam"]
+    _paginate(iam, {
+        "list_attached_role_policies": lambda **kw: iter([{"AttachedPolicies": []}]),
+        "list_role_policies": lambda **kw: iter([{"PolicyNames": []}]),
+    })
+    lam.get_policy.side_effect = _denied("ResourceNotFoundException", "GetPolicy")
+
+    def list_url_configs(FunctionName):
+        if FunctionName == "fn-alias-public":
+            # $LATEST has no URL; only the live alias is exposed with AuthType=NONE.
+            return iter([
+                {"FunctionUrlConfigs": [{
+                    "FunctionUrl": "https://alias.lambda-url.eu-west-1.on.aws/",
+                    "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-alias-public:live",
+                    "AuthType": "NONE",
+                }]},
+            ])
+        if FunctionName == "fn-alias-iam-paged":
+            return iter([
+                {"FunctionUrlConfigs": [{
+                    "FunctionUrl": "https://latest.lambda-url.eu-west-1.on.aws/",
+                    "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-alias-iam-paged",
+                    "AuthType": "AWS_IAM",
+                }]},
+                {"FunctionUrlConfigs": [{
+                    "FunctionUrl": "https://prod.lambda-url.eu-west-1.on.aws/",
+                    "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-alias-iam-paged:prod",
+                    "AuthType": "AWS_IAM",
+                }]},
+            ])
+        return iter([{"FunctionUrlConfigs": []}])
+
+    _paginate(lam, {
+        "list_functions": [{"Functions": [
+            {
+                "FunctionName": "fn-alias-public",
+                "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-alias-public",
+                "Runtime": "python3.12",
+                "PackageType": "Zip",
+                "Role": f"arn:aws:iam::{ACCOUNT}:role/scoped-role",
+            },
+            {
+                "FunctionName": "fn-alias-iam-paged",
+                "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-alias-iam-paged",
+                "Runtime": "python3.12",
+                "PackageType": "Zip",
+                "Role": f"arn:aws:iam::{ACCOUNT}:role/scoped-role",
+            },
+        ]}],
+        "list_function_url_configs": list_url_configs,
+    })
+
+    res = scanner.scan_lambda(REGION)
+    assert res["coverage"] == "complete"
+    by_name = {f["name"]: f for f in res["functions"]}
+
+    alias_fn = by_name["fn-alias-public"]
+    assert alias_fn["has_public_function_url"] is True
+    assert alias_fn["function_url_auth_type"] == "NONE"
+    assert alias_fn["function_url"] == "https://alias.lambda-url.eu-west-1.on.aws/"
+    assert alias_fn["function_url_qualifiers"] == ["live"]
+    assert alias_fn["function_url_configs"] == [{
+        "function_url": "https://alias.lambda-url.eu-west-1.on.aws/",
+        "auth_type": "NONE",
+        "qualifier": "live",
+        "function_arn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-alias-public:live",
+    }]
+    findings = check_lambda_function_url_public(
+        {"status": "ok", "functions": [alias_fn]}, account_id=ACCOUNT, region=REGION
+    )
+    assert len(findings) == 1
+    assert findings[0]["metadata"]["function_url_qualifiers"] == ["live"]
+
+    paged = by_name["fn-alias-iam-paged"]
+    assert paged["has_public_function_url"] is False
+    assert {cfg["qualifier"] for cfg in paged["function_url_configs"]} == {"$LATEST", "prod"}
+    lam.get_function_url_config.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +536,10 @@ def test_all_eight_phase6_1_rules_score_compliance_and_unknown_guards():
     assert res["health_score"]["value"] is not None
     assert expected_rules.issubset(set(res["health_score"]["applicable_rules"]))
     assert all(f["compliance"] for f in res["findings"])
+    versioning_finding = next(f for f in res["findings"] if f["rule"] == "S3_BUCKET_VERSIONING_DISABLED")
+    versioning_controls = {(c["framework"], c["control_id"]) for c in versioning_finding["compliance"]}
+    assert ("SOC2", "A1.2") in versioning_controls
+    assert ("CIS_AWS_3_0", "2.1.2") not in versioning_controls
 
     # Unknown value on an extended field marks coverage partial and omits health score & pass_rate_pct
     unk_scan = _base_complete_scan()
@@ -533,10 +627,44 @@ def test_verify_remediation_supports_all_eight_phase6_1_rules(tmp_path, monkeypa
 
     # LAMBDA_FUNCTION_URL_PUBLIC
     _rec("e-lam-url", "LAMBDA_FUNCTION_URL_PUBLIC", "fn-1")
-    clients["lambda"].get_function_url_config.return_value = {"AuthType": "NONE"}
+    _paginate(clients["lambda"], {
+        "list_function_url_configs": lambda **kw: iter([{"FunctionUrlConfigs": [{
+            "AuthType": "NONE",
+            "FunctionUrl": "https://abc.lambda-url.eu-west-1.on.aws/",
+            "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-1",
+        }]}]),
+    })
     assert playbooks.verify_remediation("e-lam-url", store=store)["verification_status"] == "still_vulnerable"
-    clients["lambda"].get_function_url_config.return_value = {"AuthType": "AWS_IAM"}
+    _paginate(clients["lambda"], {
+        "list_function_url_configs": lambda **kw: iter([{"FunctionUrlConfigs": [{
+            "AuthType": "AWS_IAM",
+            "FunctionUrl": "https://abc.lambda-url.eu-west-1.on.aws/",
+            "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-1",
+        }]}]),
+    })
     assert playbooks.verify_remediation("e-lam-url", store=store)["verification_status"] == "verified_fixed"
+
+    # Alias-only public Function URL: $LATEST has no URL, alias live is AuthType=NONE.
+    _rec("e-lam-alias-url", "LAMBDA_FUNCTION_URL_PUBLIC", "fn-alias")
+    _paginate(clients["lambda"], {
+        "list_function_url_configs": lambda **kw: iter([{"FunctionUrlConfigs": [{
+            "AuthType": "NONE",
+            "FunctionUrl": "https://alias.lambda-url.eu-west-1.on.aws/",
+            "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-alias:live",
+        }]}]),
+    })
+    alias_still = playbooks.verify_remediation("e-lam-alias-url", store=store)
+    assert alias_still["verification_status"] == "still_vulnerable"
+    assert alias_still["remaining_findings"][0]["metadata"]["function_url_qualifiers"] == ["live"]
+    _paginate(clients["lambda"], {
+        "list_function_url_configs": lambda **kw: iter([{"FunctionUrlConfigs": [{
+            "AuthType": "AWS_IAM",
+            "FunctionUrl": "https://alias.lambda-url.eu-west-1.on.aws/",
+            "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-alias:live",
+        }]}]),
+    })
+    assert playbooks.verify_remediation("e-lam-alias-url", store=store)["verification_status"] == "verified_fixed"
+    clients["lambda"].get_function_url_config.assert_not_called()
 
     # LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED
     _rec("e-lam-role", "LAMBDA_EXECUTION_ROLE_OVERPRIVILEGED", "fn-1")

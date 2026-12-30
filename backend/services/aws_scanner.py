@@ -872,6 +872,120 @@ def _inspect_lambda_execution_role(iam_client, role_name: str, role_cache: dict,
     return outcome
 
 
+def _lambda_function_url_qualifier(function_arn) -> str:
+    """Return the alias/version qualifier from a Function URL ARN, else ``$LATEST``."""
+    if not isinstance(function_arn, str) or not function_arn.strip():
+        return "$LATEST"
+    parts = function_arn.strip().split(":")
+    # arn:partition:lambda:region:account:function:name[:qualifier]
+    if len(parts) >= 8 and parts[5] == "function" and parts[7]:
+        return parts[7]
+    return "$LATEST"
+
+
+def inspect_lambda_function_urls(client, function_name: str) -> dict:
+    """Inspect every Function URL on a Lambda function, including aliases and versions.
+
+    ``GetFunctionUrlConfig`` without a qualifier only inspects ``$LATEST``. Listing
+    configs is required to detect public (``AuthType=NONE``) URLs attached to aliases.
+    ``ResourceNotFoundException`` means no Function URL configs exist for the function.
+    Access-denied and malformed responses leave publicity unknown (``None``).
+    """
+    empty = {
+        "has_public_function_url": False,
+        "function_url": None,
+        "function_url_auth_type": None,
+        "function_url_configs": [],
+        "function_url_qualifiers": [],
+        "errors": [],
+    }
+    unknown = {
+        "has_public_function_url": None,
+        "function_url": None,
+        "function_url_auth_type": None,
+        "function_url_configs": [],
+        "function_url_qualifiers": [],
+        "errors": [],
+    }
+    raw_configs = []
+    try:
+        for page in client.get_paginator("list_function_url_configs").paginate(FunctionName=function_name):
+            if not isinstance(page, dict):
+                raise ValueError("Invalid Lambda list_function_url_configs response")
+            page_configs = page.get("FunctionUrlConfigs")
+            if page_configs is None:
+                page_configs = []
+            if not isinstance(page_configs, list):
+                raise ValueError("Invalid Lambda FunctionUrlConfigs list")
+            raw_configs.extend(page_configs)
+    except ClientError as error:
+        if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
+            return empty
+        unknown["errors"] = [{"operation": "list_function_url_configs", **_error(error)}]
+        return unknown
+    except Exception as error:
+        unknown["errors"] = [{"operation": "list_function_url_configs", **_error(error)}]
+        return unknown
+
+    configs = []
+    parse_errors = []
+    for item in raw_configs:
+        if not isinstance(item, dict):
+            parse_errors.append({
+                "operation": "list_function_url_configs",
+                "code": "InvalidFunctionUrlConfig",
+                "message": "AWS inspection failed; check permissions and retry.",
+            })
+            continue
+        auth_type = item.get("AuthType")
+        if not isinstance(auth_type, str) or not auth_type.strip():
+            parse_errors.append({
+                "operation": "list_function_url_configs",
+                "code": "InvalidFunctionUrlAuthType",
+                "message": "AWS inspection failed; check permissions and retry.",
+            })
+            continue
+        function_arn = item.get("FunctionArn") if isinstance(item.get("FunctionArn"), str) else ""
+        qualifier = _lambda_function_url_qualifier(function_arn)
+        configs.append({
+            "function_url": item.get("FunctionUrl") or None,
+            "auth_type": auth_type.strip(),
+            "qualifier": qualifier,
+            "function_arn": function_arn or None,
+        })
+
+    public_configs = [cfg for cfg in configs if cfg["auth_type"].upper() == "NONE"]
+    if parse_errors:
+        # Incomplete inspection must not be recorded as safe.
+        return {
+            "has_public_function_url": True if public_configs else None,
+            "function_url": (public_configs[0]["function_url"] if public_configs else None),
+            "function_url_auth_type": (public_configs[0]["auth_type"] if public_configs else None),
+            "function_url_configs": configs,
+            "function_url_qualifiers": [cfg["qualifier"] for cfg in public_configs],
+            "errors": parse_errors,
+        }
+
+    if public_configs:
+        chosen = public_configs[0]
+        has_public = True
+    elif configs:
+        chosen = configs[0]
+        has_public = False
+    else:
+        chosen = None
+        has_public = False
+
+    return {
+        "has_public_function_url": has_public,
+        "function_url": chosen["function_url"] if chosen else None,
+        "function_url_auth_type": chosen["auth_type"] if chosen else None,
+        "function_url_configs": configs,
+        "function_url_qualifiers": [cfg["qualifier"] for cfg in public_configs],
+        "errors": [],
+    }
+
+
 @_scan("functions")
 def scan_lambda(region: str = "") -> dict:
     """Inspect Lambda functions for public policies, function URLs, execution roles, and deprecated runtimes."""
@@ -907,28 +1021,13 @@ def scan_lambda(region: str = "") -> dict:
         except Exception as error:
             fn_errors.append({"operation": "get_policy", **_error(error)})
 
-        function_url = None
-        function_url_auth_type = None
-        has_public_function_url = None
-        try:
-            url_resp = client.get_function_url_config(FunctionName=name)
-            if not isinstance(url_resp, dict):
-                raise ValueError("Invalid Lambda get_function_url_config response")
-            auth_type = url_resp.get("AuthType")
-            if not isinstance(auth_type, str) or not auth_type.strip():
-                raise ValueError("Invalid Lambda Function URL AuthType")
-            function_url_auth_type = auth_type.strip()
-            function_url = url_resp.get("FunctionUrl") or None
-            has_public_function_url = function_url_auth_type.upper() == "NONE"
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
-                function_url = None
-                function_url_auth_type = None
-                has_public_function_url = False
-            else:
-                fn_errors.append({"operation": "get_function_url_config", **_error(error)})
-        except Exception as error:
-            fn_errors.append({"operation": "get_function_url_config", **_error(error)})
+        url_inspection = inspect_lambda_function_urls(client, name)
+        function_url = url_inspection["function_url"]
+        function_url_auth_type = url_inspection["function_url_auth_type"]
+        has_public_function_url = url_inspection["has_public_function_url"]
+        function_url_configs = url_inspection["function_url_configs"]
+        function_url_qualifiers = url_inspection["function_url_qualifiers"]
+        fn_errors.extend(url_inspection["errors"])
 
         execution_role_overprivileged = None
         overprivileged_policies = []
@@ -961,6 +1060,8 @@ def scan_lambda(region: str = "") -> dict:
             "function_url": function_url,
             "function_url_auth_type": function_url_auth_type,
             "has_public_function_url": has_public_function_url,
+            "function_url_configs": function_url_configs,
+            "function_url_qualifiers": function_url_qualifiers,
             "execution_role_overprivileged": execution_role_overprivileged,
             "overprivileged_policies": overprivileged_policies,
             "errors": fn_errors,
@@ -970,8 +1071,9 @@ def scan_lambda(region: str = "") -> dict:
 
     result = _result("functions", functions, errors, inventory_complete)
     result["scope"] = (
-        "Lambda functions in the selected region. Resource-based policy exposure, Function URL AuthType, "
-        "overly permissive (*:*) execution role policies, and deprecated managed runtimes are assessed."
+        "Lambda functions in the selected region. Resource-based policy exposure, Function URL AuthType "
+        "for $LATEST and aliases, overly permissive (*:*) execution role policies, and deprecated managed "
+        "runtimes are assessed."
     )
     return result
 
