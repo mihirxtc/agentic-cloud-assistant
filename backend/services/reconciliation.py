@@ -76,12 +76,28 @@ def inspect_action(execution_id):
         elif entry.get('action_type') == 'eks_restrict_endpoint':
             cluster = connection.client('eks', region_name=connection.region).describe_cluster(name=entry['cluster_name']).get('cluster') or {}
             vpc_cfg = cluster.get('resourcesVpcConfig') or {}
+            update_evidence = {}
+            update_id = str(entry.get('eks_update_id') or '').strip()
+            if update_id:
+                try:
+                    update = connection.client('eks', region_name=connection.region).describe_update(
+                        name=entry['cluster_name'], updateId=update_id
+                    ).get('update') or {}
+                    update_evidence = {
+                        'eks_update_id': update_id,
+                        'eks_update_status': update.get('status'),
+                    }
+                except Exception:
+                    update_evidence = {'eks_update_id': update_id, 'eks_update_status': None}
             evidence.update(
                 cluster_name=entry['cluster_name'],
                 cluster_status=cluster.get('status'),
                 endpoint_public_access=vpc_cfg.get('endpointPublicAccess'),
+                endpoint_private_access=vpc_cfg.get('endpointPrivateAccess'),
                 current_public_access_cidrs=vpc_cfg.get('publicAccessCidrs'),
-                message='Inspect current EKS cluster endpoint configuration and stop the original worker before offline recovery; the lock is retained.',
+                reviewed_endpoint_private_access=entry.get('endpoint_private_access'),
+                **update_evidence,
+                message='Inspect current EKS cluster endpoint configuration and any in-progress UpdateClusterConfig operation; stop the original worker before offline recovery. The lock is retained.',
             )
         elif entry.get('action_type') == 'iam_password_policy':
             from services import aws_scanner as scanner

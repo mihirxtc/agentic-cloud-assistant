@@ -316,9 +316,12 @@ def test_eks_restrict_public_endpoint_lifecycle_and_drift(phase62_env, monkeypat
         assert resourcesVpcConfig["endpointPublicAccess"] is True
         assert resourcesVpcConfig["endpointPrivateAccess"] is True
         cluster_state["cidrs"] = list(resourcesVpcConfig["publicAccessCidrs"])
-        return {}
+        return {"update": {"id": "upd-eks-1", "status": "InProgress", "type": "EndpointAccessUpdate"}}
 
     eks.update_cluster_config.side_effect = update_cfg
+    eks.describe_update.side_effect = lambda name, updateId: {
+        "update": {"id": updateId, "status": "Successful", "type": "EndpointAccessUpdate"}
+    }
 
     # Outside server admin_cidrs -> rejected before locking
     with pytest.raises(ValueError, match="outside server-approved"):
@@ -344,6 +347,216 @@ def test_eks_restrict_public_endpoint_lifecycle_and_drift(phase62_env, monkeypat
     )
     assert updating_prop["status"] == "plan_failed"
     assert "UPDATING" in updating_prop["error"]
+
+
+def test_eks_endpoint_private_access_drift_invalidates_before_mutation(phase62_env, monkeypatch):
+    monkeypatch.setattr(
+        playbooks,
+        "load_server_resource_policy",
+        lambda: {"authorized_targets": {}, "allowed_amis": [], "admin_cidrs": ["203.0.113.0/24"]},
+    )
+    eks = phase62_env.clients["eks"]
+    cluster_state = {"status": "ACTIVE", "cidrs": ["0.0.0.0/0"], "private": True}
+    eks.describe_cluster.side_effect = lambda name: {
+        "cluster": {
+            "name": name,
+            "status": cluster_state["status"],
+            "resourcesVpcConfig": {
+                "endpointPublicAccess": True,
+                "endpointPrivateAccess": cluster_state["private"],
+                "publicAccessCidrs": list(cluster_state["cidrs"]),
+            },
+        }
+    }
+
+    prop = action_service.propose_eks_restrict_endpoint(
+        "eks-prod", phase62_env.scan_id, admin_cidrs=["203.0.113.10/32"], idempotency_key="eks_priv_prop_01"
+    )
+    assert prop["status"] == "awaiting_approval"
+    assert prop["endpoint_private_access"] is True
+
+    cluster_state["private"] = False
+    invalidated = action_service.decide(
+        prop["execution_id"], True, prop["approval_digest"], idempotency_key="eks_priv_app_01"
+    )
+    assert invalidated["status"] == "invalidated"
+    assert "endpointPrivateAccess" in invalidated["error"]
+    eks.update_cluster_config.assert_not_called()
+
+
+def test_eks_mixed_server_admin_cidrs_filter_to_ipv4(phase62_env, monkeypatch):
+    mixed_policy = {
+        "authorized_targets": {},
+        "allowed_amis": [],
+        "admin_cidrs": ["203.0.113.0/24", "2001:db8::/32"],
+    }
+    monkeypatch.setattr(playbooks, "load_server_resource_policy", lambda: mixed_policy)
+
+    rendered = playbooks.render_playbook(
+        "eks_restrict_public_endpoint",
+        resource_id="eks-prod",
+        policy=mixed_policy,
+    )
+    assert rendered["parameters"]["admin_cidrs"] == ["203.0.113.0/24"]
+
+    with pytest.raises(ValueError, match="IPv4"):
+        playbooks.render_playbook(
+            "eks_restrict_public_endpoint",
+            resource_id="eks-prod",
+            admin_cidrs=["203.0.113.10/32", "2001:db8::1/128"],
+            policy=mixed_policy,
+        )
+    with pytest.raises(ValueError, match="IPv4"):
+        playbooks.render_playbook(
+            "eks_restrict_public_endpoint",
+            resource_id="eks-prod",
+            policy={"admin_cidrs": ["2001:db8::/32"]},
+        )
+
+    eks = phase62_env.clients["eks"]
+    eks.describe_cluster.side_effect = lambda name: {
+        "cluster": {
+            "name": name,
+            "status": "ACTIVE",
+            "resourcesVpcConfig": {
+                "endpointPublicAccess": True,
+                "endpointPrivateAccess": True,
+                "publicAccessCidrs": ["0.0.0.0/0"],
+            },
+        }
+    }
+    prop = action_service.propose_eks_restrict_endpoint(
+        "eks-prod", phase62_env.scan_id, idempotency_key="eks_mixed_prop_01"
+    )
+    assert prop["status"] == "awaiting_approval"
+    assert prop["admin_cidrs"] == ["203.0.113.0/24"]
+
+    with pytest.raises(ValueError, match="IPv4"):
+        action_service.propose_eks_restrict_endpoint(
+            "eks-prod",
+            phase62_env.scan_id,
+            admin_cidrs=["2001:db8::1/128"],
+            idempotency_key="eks_mixed_bad_01",
+        )
+
+
+def test_eks_update_cluster_config_waits_for_async_completion(phase62_env, monkeypatch):
+    monkeypatch.setattr(
+        playbooks,
+        "load_server_resource_policy",
+        lambda: {"authorized_targets": {}, "allowed_amis": [], "admin_cidrs": ["203.0.113.0/24"]},
+    )
+    monkeypatch.setattr(action_service.time, "sleep", lambda _seconds: None)
+    eks = phase62_env.clients["eks"]
+    cluster_state = {
+        "status": "ACTIVE",
+        "cidrs": ["0.0.0.0/0"],
+        "private": True,
+        "update_status": None,
+        "polls": 0,
+    }
+    eks.describe_cluster.side_effect = lambda name: {
+        "cluster": {
+            "name": name,
+            "status": cluster_state["status"],
+            "resourcesVpcConfig": {
+                "endpointPublicAccess": True,
+                "endpointPrivateAccess": cluster_state["private"],
+                "publicAccessCidrs": list(cluster_state["cidrs"]),
+            },
+        }
+    }
+
+    def update_cfg(name, resourcesVpcConfig):
+        cluster_state["status"] = "UPDATING"
+        cluster_state["update_status"] = "InProgress"
+        cluster_state["pending_cidrs"] = list(resourcesVpcConfig["publicAccessCidrs"])
+        return {"update": {"id": "upd-async-1", "status": "InProgress", "type": "EndpointAccessUpdate"}}
+
+    def describe_update(name, updateId):
+        cluster_state["polls"] += 1
+        if cluster_state["polls"] < 3:
+            return {"update": {"id": updateId, "status": "InProgress", "type": "EndpointAccessUpdate"}}
+        cluster_state["status"] = "ACTIVE"
+        cluster_state["cidrs"] = list(cluster_state["pending_cidrs"])
+        cluster_state["update_status"] = "Successful"
+        return {"update": {"id": updateId, "status": "Successful", "type": "EndpointAccessUpdate"}}
+
+    eks.update_cluster_config.side_effect = update_cfg
+    eks.describe_update.side_effect = describe_update
+
+    prop = action_service.propose_eks_restrict_endpoint(
+        "eks-prod", phase62_env.scan_id, admin_cidrs=["203.0.113.10/32"], idempotency_key="eks_async_prop_01"
+    )
+    done = action_service.decide(prop["execution_id"], True, prop["approval_digest"], idempotency_key="eks_async_app_01")
+    assert done["status"] == "complete"
+    assert done["eks_update_id"] == "upd-async-1"
+    assert cluster_state["polls"] >= 3
+    assert cluster_state["cidrs"] == ["203.0.113.10/32"]
+    assert playbooks.verify_remediation(prop["execution_id"], store=phase62_env.store)["verification_status"] == "verified_fixed"
+
+    cluster_state["status"] = "UPDATING"
+    incomplete = playbooks.verify_remediation(prop["execution_id"], store=phase62_env.store)
+    assert incomplete["verification_status"] == "verification_incomplete"
+    assert "UPDATING" in incomplete["message"]
+
+
+def test_eks_async_update_failure_and_timeout_are_not_marked_complete(phase62_env, monkeypatch):
+    monkeypatch.setattr(
+        playbooks,
+        "load_server_resource_policy",
+        lambda: {"authorized_targets": {}, "allowed_amis": [], "admin_cidrs": ["203.0.113.0/24"]},
+    )
+    monkeypatch.setattr(action_service.time, "sleep", lambda _seconds: None)
+    eks = phase62_env.clients["eks"]
+    cluster_state = {"status": "ACTIVE", "cidrs": ["0.0.0.0/0"], "private": True}
+    eks.describe_cluster.side_effect = lambda name: {
+        "cluster": {
+            "name": name,
+            "status": cluster_state["status"],
+            "resourcesVpcConfig": {
+                "endpointPublicAccess": True,
+                "endpointPrivateAccess": cluster_state["private"],
+                "publicAccessCidrs": list(cluster_state["cidrs"]),
+            },
+        }
+    }
+
+    def start_update(name, resourcesVpcConfig):
+        cluster_state["status"] = "UPDATING"
+        return {"update": {"id": "upd-fail-1", "status": "InProgress", "type": "EndpointAccessUpdate"}}
+
+    eks.update_cluster_config.side_effect = start_update
+    eks.describe_update.side_effect = lambda name, updateId: {
+        "update": {"id": updateId, "status": "Failed", "type": "EndpointAccessUpdate"}
+    }
+
+    prop = action_service.propose_eks_restrict_endpoint(
+        "eks-prod", phase62_env.scan_id, admin_cidrs=["203.0.113.10/32"], idempotency_key="eks_fail_prop_01"
+    )
+    failed = action_service.decide(prop["execution_id"], True, prop["approval_digest"], idempotency_key="eks_fail_app_01")
+    assert failed["status"] == "failed"
+    assert "failed" in failed["error"]
+    assert phase62_env.store.has_active_lock(prop["execution_id"]) is True
+
+    cluster_state["status"] = "ACTIVE"
+    cluster_state["cidrs"] = ["0.0.0.0/0"]
+    monkeypatch.setattr(action_service, "EKS_UPDATE_TIMEOUT_SECONDS", 0)
+    eks.describe_update.side_effect = lambda name, updateId: {
+        "update": {"id": updateId, "status": "InProgress", "type": "EndpointAccessUpdate"}
+    }
+    timeout_prop = action_service.propose_eks_restrict_endpoint(
+        "eks-timeout", phase62_env.scan_id, admin_cidrs=["203.0.113.10/32"], idempotency_key="eks_timeout_prop_01"
+    )
+    timed_out = action_service.decide(
+        timeout_prop["execution_id"], True, timeout_prop["approval_digest"], idempotency_key="eks_timeout_app_01"
+    )
+    assert timed_out["status"] == "uncertain"
+    assert timed_out["eks_update_id"] == "upd-fail-1"
+    evidence = reconciliation.inspect_action(timeout_prop["execution_id"])
+    assert evidence["cluster_status"] == "UPDATING"
+    assert evidence["eks_update_status"] == "InProgress"
+    assert evidence["endpoint_private_access"] is True
 
 
 # ---------------------------------------------------------------------------

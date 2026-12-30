@@ -279,6 +279,31 @@ def validate_admin_cidrs(
     return normalized
 
 
+def resolve_eks_admin_cidrs(
+    cidrs: list[str] | None,
+    *,
+    server_policy: dict[str, Any] | None = None,
+) -> list[str]:
+    """Resolve IPv4 admin CIDRs for EKS publicAccessCidrs.
+
+    Explicit caller-supplied CIDRs must be IPv4-only. When the caller omits
+    admin_cidrs, fall back to server resource_policy.admin_cidrs and keep only
+    IPv4 entries so mixed IPv4/IPv6 policy does not block the EKS playbook.
+    """
+    explicit = bool(cidrs)
+    validated = validate_admin_cidrs(cidrs, server_policy=server_policy)
+    ipv4_cidrs = [c for c in validated if ipaddress.ip_network(c).version == 4]
+    if explicit:
+        if not ipv4_cidrs or len(ipv4_cidrs) != len(validated):
+            raise ValueError("EKS publicAccessCidrs requires explicit non-world-open IPv4 admin CIDRs only")
+        return ipv4_cidrs
+    if not ipv4_cidrs:
+        raise ValueError(
+            "EKS publicAccessCidrs requires at least one IPv4 admin CIDR in runner resource_policy.admin_cidrs"
+        )
+    return ipv4_cidrs
+
+
 def list_playbooks(rule: str = "", *, policy: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """Return deterministic remediation playbook metadata, optionally filtered by rule."""
     effective_policy = policy_config(policy) if policy is not None else load_server_resource_policy()
@@ -760,10 +785,7 @@ def render_playbook(
         cluster_name = (resource_id or "").strip()
         if not EKS_CLUSTER_RE.fullmatch(cluster_name):
             raise ValueError("resource_id must be a valid EKS cluster name")
-        validated_cidrs = validate_admin_cidrs(admin_cidrs, server_policy=effective_policy)
-        ipv4_cidrs = [c for c in validated_cidrs if ipaddress.ip_network(c).version == 4]
-        if not ipv4_cidrs or len(ipv4_cidrs) != len(validated_cidrs):
-            raise ValueError("EKS publicAccessCidrs requires explicit non-world-open IPv4 admin CIDRs only")
+        ipv4_cidrs = resolve_eks_admin_cidrs(admin_cidrs, server_policy=effective_policy)
         return {
             "playbook_id": pid,
             "mode": "direct_api",
@@ -1395,6 +1417,14 @@ def _verify_target_rule(
             vpc_cfg = cluster.get("resourcesVpcConfig") if isinstance(cluster, dict) else None
             if not isinstance(vpc_cfg, dict):
                 raise ValueError("Invalid EKS describe_cluster response")
+            cluster_status = str(cluster.get("status") or "")
+            if cluster_status and cluster_status.upper() != "ACTIVE":
+                return (
+                    "verification_incomplete",
+                    [],
+                    [],
+                    f"EKS cluster {resource_id} is in '{cluster_status}' state; wait until ACTIVE before verifying endpoint restriction.",
+                )
             endpoint_public = vpc_cfg.get("endpointPublicAccess")
             raw_cidrs = vpc_cfg.get("publicAccessCidrs")
             if endpoint_public is False:

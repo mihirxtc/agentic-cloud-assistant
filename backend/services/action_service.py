@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
+import time
 
 from services.aws_connection import get_connection, require_record_connection, require_scan_connection
 from services.storage import get_execution_store
@@ -21,6 +22,9 @@ DIRECT_ACTION_TYPES = (
     'iam_password_policy',
     'iam_deactivate_key',
 )
+# EKS UpdateClusterConfig is asynchronous and commonly stays UPDATING for several minutes.
+EKS_UPDATE_TIMEOUT_SECONDS = 12 * 60
+EKS_UPDATE_POLL_INTERVAL_SECONDS = 5
 
 
 def fingerprint(value):
@@ -640,7 +644,97 @@ def _inspect_eks_endpoint_target(cluster_name):
         'cluster_name': cluster_name,
         'endpoint_private_access': bool(vpc_cfg.get('endpointPrivateAccess', False)),
         'current_public_cidrs': current_cidrs,
+        'status': status or 'ACTIVE',
     }
+
+
+def _eks_update_id(response):
+    update = response.get('update') if isinstance(response, dict) else None
+    if not isinstance(update, dict):
+        return None
+    update_id = str(update.get('id') or '').strip()
+    return update_id or None
+
+
+def _wait_for_eks_endpoint_update(client, cluster_name, update_id, expected_cidrs, expected_private, execution_id):
+    """Poll describe_update/describe_cluster until the async endpoint change finishes or times out."""
+    from services.jobs import progress
+    expected = sorted(expected_cidrs)
+    deadline = time.monotonic() + EKS_UPDATE_TIMEOUT_SECONDS
+    last_update_status = None
+    last_cluster_status = None
+    while True:
+        progress('Waiting for EKS cluster endpoint update to finish', execution_id)
+        if update_id:
+            try:
+                update_resp = client.describe_update(name=cluster_name, updateId=update_id)
+            except Exception:
+                return {
+                    'success': False,
+                    'uncertain': True,
+                    'error': 'EKS cluster update was dispatched but describe_update failed; inspect cluster state before retrying',
+                    'apply_output': 'Outcome uncertain; automatic retry is blocked',
+                    'eks_update_id': update_id,
+                }
+            update = update_resp.get('update') if isinstance(update_resp, dict) else None
+            last_update_status = str((update or {}).get('status') or '')
+            if last_update_status in ('Failed', 'Cancelled'):
+                return {
+                    'success': False,
+                    'error': f'EKS cluster config update {last_update_status.lower()}',
+                    'apply_output': f'EKS UpdateClusterConfig {last_update_status.lower()} for {cluster_name}',
+                    'eks_update_id': update_id,
+                    'eks_update_status': last_update_status,
+                }
+        try:
+            cluster_resp = client.describe_cluster(name=cluster_name)
+        except Exception:
+            return {
+                'success': False,
+                'uncertain': True,
+                'error': 'EKS cluster update was dispatched but describe_cluster failed; inspect cluster state before retrying',
+                'apply_output': 'Outcome uncertain; automatic retry is blocked',
+                'eks_update_id': update_id,
+            }
+        cluster = cluster_resp.get('cluster') if isinstance(cluster_resp, dict) else None
+        last_cluster_status = str((cluster or {}).get('status') or '') if isinstance(cluster, dict) else ''
+        vpc_cfg = cluster.get('resourcesVpcConfig') if isinstance(cluster, dict) else None
+        live_cidrs = []
+        live_private = None
+        if isinstance(vpc_cfg, dict) and isinstance(vpc_cfg.get('publicAccessCidrs'), list):
+            live_cidrs = sorted({c.strip() for c in vpc_cfg['publicAccessCidrs'] if isinstance(c, str) and c.strip()})
+            if isinstance(vpc_cfg.get('endpointPrivateAccess'), bool):
+                live_private = vpc_cfg['endpointPrivateAccess']
+        update_done = (not update_id) or last_update_status == 'Successful'
+        cluster_ready = last_cluster_status.upper() == 'ACTIVE'
+        cidrs_applied = live_cidrs == expected
+        private_preserved = live_private is None or live_private == bool(expected_private)
+        if update_done and cluster_ready and cidrs_applied and private_preserved:
+            result = {
+                'success': True,
+                'apply_output': f"Updated EKS cluster {cluster_name} publicAccessCidrs to {', '.join(expected_cidrs)}",
+                'resources_applied': [cluster_name],
+            }
+            if update_id:
+                result['eks_update_id'] = update_id
+            return result
+        if time.monotonic() >= deadline:
+            result = {
+                'success': False,
+                'uncertain': True,
+                'error': (
+                    f"EKS cluster '{cluster_name}' is still updating after the bounded wait; "
+                    'inspect describe_update/describe_cluster before retrying'
+                ),
+                'apply_output': 'EKS endpoint update is still in progress; automatic retry is blocked',
+                'cluster_status': last_cluster_status or None,
+            }
+            if update_id:
+                result['eks_update_id'] = update_id
+            if last_update_status:
+                result['eks_update_status'] = last_update_status
+            return result
+        time.sleep(EKS_UPDATE_POLL_INTERVAL_SECONDS)
 
 
 def propose_eks_restrict_endpoint(
@@ -655,16 +749,12 @@ def propose_eks_restrict_endpoint(
     rule='',
     playbook_id='eks_restrict_public_endpoint',
 ):
-    import ipaddress
-    from services.remediation_playbooks import validate_admin_cidrs
+    from services.remediation_playbooks import resolve_eks_admin_cidrs
     require_scan_connection(scan_id, get_connection().region)
     clean_name = str(cluster_name or '').strip()
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,99}', clean_name):
         raise ValueError('Supply a valid EKS cluster name')
-    validated = validate_admin_cidrs(admin_cidrs)
-    ipv4_cidrs = [c for c in validated if ipaddress.ip_network(c).version == 4]
-    if not ipv4_cidrs or len(ipv4_cidrs) != len(validated):
-        raise ValueError('EKS publicAccessCidrs requires explicit non-world-open IPv4 admin CIDRs only')
+    ipv4_cidrs = resolve_eks_admin_cidrs(admin_cidrs)
     extra = _target_fields(
         finding_id=finding_id,
         resource_id=resource_id or clean_name,
@@ -992,6 +1082,8 @@ def execute_claimed(entry):
             live = _inspect_eks_endpoint_target(entry['cluster_name'])
             if live['current_public_cidrs'] != entry['current_public_cidrs']:
                 raise ValueError('EKS cluster publicAccessCidrs changed since review; create a new proposal')
+            if live['endpoint_private_access'] != bool(entry.get('endpoint_private_access', False)):
+                raise ValueError('EKS cluster endpointPrivateAccess changed since review; create a new proposal')
         elif entry['action_type'] == 'iam_password_policy':
             live = _inspect_iam_password_policy_target()
             if live['current_policy'] != entry['current_policy']:
@@ -1075,19 +1167,23 @@ def execute_claimed(entry):
         elif entry['action_type'] == 'eks_restrict_endpoint':
             client = get_connection().client('eks', region_name=get_connection().region)
             progress('Restricting EKS public API endpoint CIDRs', execution_id)
-            client.update_cluster_config(
+            reviewed_private = bool(entry.get('endpoint_private_access', False))
+            update_resp = client.update_cluster_config(
                 name=entry['cluster_name'],
                 resourcesVpcConfig={
                     'endpointPublicAccess': True,
-                    'endpointPrivateAccess': bool(entry.get('endpoint_private_access', False)),
+                    'endpointPrivateAccess': reviewed_private,
                     'publicAccessCidrs': list(entry['admin_cidrs']),
                 },
             )
-            result = {
-                'success': True,
-                'apply_output': f"Updated EKS cluster {entry['cluster_name']} publicAccessCidrs to {', '.join(entry['admin_cidrs'])}",
-                'resources_applied': [entry['cluster_name']],
-            }
+            result = _wait_for_eks_endpoint_update(
+                client,
+                entry['cluster_name'],
+                _eks_update_id(update_resp),
+                list(entry['admin_cidrs']),
+                reviewed_private,
+                execution_id,
+            )
         elif entry['action_type'] == 'iam_password_policy':
             client = get_connection().client('iam')
             progress('Updating IAM account password policy', execution_id)
