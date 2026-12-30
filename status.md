@@ -2,6 +2,23 @@
 
 Updated: **28 December 2026** (UTC).
 
+## Expanded Guarded Direct-API Remediation Playbooks (Phase 6.2) — 28 December 2026
+
+Implemented Phase 6.2 on branch `phase-6-2-expanded-playbooks` (stacked on Phase 6.1 `0bb6b8d`), adding **5 deterministic direct-API remediation playbooks** (bringing the catalog from 8 to **13 playbooks**) while preserving Step 6–8 SHA-256 `approval_digest` sealing, target locks, live pre-mutation drift checks, read-only reconciliation evidence, and target-specific `verify_remediation`:
+
+- **Five new guarded direct-API actions (`backend/services/action_service.py`, `backend/services/reconciliation.py`):**
+  - `rds_snapshot_private` (`propose_rds_snapshot_private`): supports both manual RDS DB snapshots (`RDS_SNAPSHOT_PUBLIC`) and Aurora DB cluster snapshots (`RDS_CLUSTER_SNAPSHOT_PUBLIC`); removes only `'all'` from the `restore` attribute while preserving private cross-account shares, locks `rds_snap:<hash>`, and verifies restore attributes have not drifted before dispatch.
+  - `lambda_revoke_public` (`propose_lambda_revoke_public`): inspects `lambda:GetPolicy` for public wildcard statements, fails closed if any public statement lacks an explicit `Sid`, seals exact `statement_ids` + `RevisionId`, checks live drift, and removes only reviewed SIDs via `lambda:RemovePermission`.
+  - `eks_restrict_endpoint` (`propose_eks_restrict_endpoint`): validates non-world-open IPv4 CIDRs against server-approved `resource_policy.admin_cidrs`, requires cluster `ACTIVE` state, preserves `endpointPrivateAccess`, checks live `publicAccessCidrs` drift, and calls `eks:UpdateClusterConfig`.
+  - `iam_password_policy` (`propose_iam_password_policy`): upgrades weak/missing IAM account password policies to CIS baseline (`MinimumPasswordLength >= 14`, upper/lower/number/symbol requirements, 24-password reuse prevention, `<=90`-day rotation) while preserving stricter existing settings and locking `iam_pw:<hash>`.
+  - `iam_deactivate_key` (`propose_iam_deactivate_key`): resolves either full key IDs or masked finding prefixes (`<user>/AKIA...`), keeps raw `access_key_id` stripped from `action_view` and `plan_output`, verifies key is still `Active` and >90 days stale at both propose and execute time, and reversibly deactivates via `iam:UpdateAccessKey(Status='Inactive')` (never deletes).
+  - Extended `reconciliation.inspect_action()` with read-only live AWS inspection for all 5 new action types (keeping target locks held for operator review on uncertain outcomes).
+- **Playbook catalog, MCP wiring & frontend UI (`backend/services/remediation_playbooks.py`, `backend/mcp_server.py`, `frontend/src/components/panels/SecurityPanel.jsx`):**
+  - Registered `rds_make_snapshot_private`, `lambda_revoke_public_policy`, `eks_restrict_public_endpoint`, `iam_enforce_password_policy`, and `iam_deactivate_stale_key` in `PLAYBOOKS`, `render_playbook()`, `select_auto_playbook_for_finding()` (gating EKS auto-selection on server IPv4 `admin_cidrs`), `agent_run`, `propose_remediation_playbook`, and `SecurityPanel.jsx` `PLAYBOOK_FIX_MAP`.
+  - Added comprehensive offline suite `backend/tests/test_phase6_2_expanded_playbooks.py` and updated `test_phase3_2_playbooks_and_verification.py`, `docs/release-checklist.md`, and `todo.md`.
+- **Verification (28 December 2026 — pending CI / verification host):**
+  - Local test/build execution skipped on this machine per operator request; run `cd backend && ../.venv/bin/python -m pytest -q` (including `tests/test_phase6_2_expanded_playbooks.py`) and `cd frontend && npm run lint && npm test && npm run build` in CI or on the verification host before merging.
+
 ## Deeper AWS Scanners: Lambda URLs & Execution Roles, EKS Audit Logging & Secrets Encryption, S3 Encryption & Versioning, Secrets Manager & GuardDuty (Phase 6.1) — 28 December 2026
 
 Implemented Phase 6.1 on branch `phase-6-1-deeper-aws-scanners` (from `main` `d86a2e3`), expanding read-only AWS security coverage from 11 services / 20 rules to **13 services / 28 deterministic rules** while preserving strict `complete`/`partial`/`failed` coverage, fail-closed unknown (`None`) guards, CIS AWS v3.0 / SOC 2 compliance mappings, RBAC tool mapping, and target-specific post-fix verification:

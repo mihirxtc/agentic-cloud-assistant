@@ -38,6 +38,84 @@ def inspect_action(execution_id):
                 ebs_encryption_by_default=bool(status.get('EbsEncryptionByDefault')),
                 message='Inspect current regional EBS default encryption state and stop the original worker before offline recovery; the lock is retained.',
             )
+        elif entry.get('action_type') == 'rds_snapshot_private':
+            rds = connection.client('rds', region_name=connection.region)
+            if entry.get('snapshot_type') == 'cluster':
+                attrs = rds.describe_db_cluster_snapshot_attributes(DBClusterSnapshotIdentifier=entry['snapshot_id'])
+                attr_list = (attrs.get('DBClusterSnapshotAttributesResult') or {}).get('DBClusterSnapshotAttributes') or []
+            else:
+                attrs = rds.describe_db_snapshot_attributes(DBSnapshotIdentifier=entry['snapshot_id'])
+                attr_list = (attrs.get('DBSnapshotAttributesResult') or {}).get('DBSnapshotAttributes') or []
+            restore_values = sorted({
+                val for a in attr_list if isinstance(a, dict) and a.get('AttributeName') == 'restore'
+                for val in (a.get('AttributeValues') or [])
+            })
+            evidence.update(
+                snapshot_id=entry['snapshot_id'],
+                snapshot_type=entry.get('snapshot_type', 'db'),
+                current_restore_values=restore_values,
+                message='Inspect current snapshot restore attributes and stop the original worker before offline recovery; the lock is retained.',
+            )
+        elif entry.get('action_type') == 'lambda_revoke_public':
+            from services import aws_scanner as scanner
+            lam = connection.client('lambda', region_name=connection.region)
+            try:
+                pol = lam.get_policy(FunctionName=entry['function_name'])
+                pub = scanner._lambda_policy_public_statements(pol.get('Policy'))
+            except Exception as err:
+                from botocore.exceptions import ClientError
+                if isinstance(err, ClientError) and err.response.get('Error', {}).get('Code') == 'ResourceNotFoundException':
+                    pub = []
+                else:
+                    raise
+            evidence.update(
+                function_name=entry['function_name'],
+                remaining_public_sids=sorted(s.get('sid', '') for s in pub if isinstance(s, dict)),
+                message='Inspect current Lambda resource policy and stop the original worker before offline recovery; the lock is retained.',
+            )
+        elif entry.get('action_type') == 'eks_restrict_endpoint':
+            cluster = connection.client('eks', region_name=connection.region).describe_cluster(name=entry['cluster_name']).get('cluster') or {}
+            vpc_cfg = cluster.get('resourcesVpcConfig') or {}
+            update_evidence = {}
+            update_id = str(entry.get('eks_update_id') or '').strip()
+            if update_id:
+                try:
+                    update = connection.client('eks', region_name=connection.region).describe_update(
+                        name=entry['cluster_name'], updateId=update_id
+                    ).get('update') or {}
+                    update_evidence = {
+                        'eks_update_id': update_id,
+                        'eks_update_status': update.get('status'),
+                    }
+                except Exception:
+                    update_evidence = {'eks_update_id': update_id, 'eks_update_status': None}
+            evidence.update(
+                cluster_name=entry['cluster_name'],
+                cluster_status=cluster.get('status'),
+                endpoint_public_access=vpc_cfg.get('endpointPublicAccess'),
+                endpoint_private_access=vpc_cfg.get('endpointPrivateAccess'),
+                current_public_access_cidrs=vpc_cfg.get('publicAccessCidrs'),
+                reviewed_endpoint_private_access=entry.get('endpoint_private_access'),
+                **update_evidence,
+                message='Inspect current EKS cluster endpoint configuration and any in-progress UpdateClusterConfig operation; stop the original worker before offline recovery. The lock is retained.',
+            )
+        elif entry.get('action_type') == 'iam_password_policy':
+            from services import aws_scanner as scanner
+            policy_data, _ = scanner._fetch_iam_password_policy(connection.client('iam'))
+            evidence.update(
+                current_password_policy=policy_data,
+                message='Inspect current IAM account password policy and stop the original worker before offline recovery; the lock is retained.',
+            )
+        elif entry.get('action_type') == 'iam_deactivate_key':
+            from services import aws_scanner as scanner
+            keys, _ = scanner._pages(connection.client('iam'), 'list_access_keys', 'AccessKeyMetadata', UserName=entry['username'])
+            matched = next((k for k in keys if k.get('AccessKeyId') == entry.get('access_key_id')), None)
+            evidence.update(
+                username=entry['username'],
+                masked_key_id=entry.get('masked_key_id'),
+                current_key_status=matched.get('Status') if isinstance(matched, dict) else 'NotFound',
+                message='Inspect current IAM access key status and stop the original worker before offline recovery; the lock is retained.',
+            )
         else:
             from services import runner_client
             outcome = runner_client.operation('outcome', entry['workspace_id'], aws_identity=entry['aws_identity'], plan_file=entry['plan_file'])
