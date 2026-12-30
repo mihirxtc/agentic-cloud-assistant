@@ -101,9 +101,14 @@ from services.action_service import (
     decide,
     propose_destroy,
     propose_ebs_default_encryption,
+    propose_eks_restrict_endpoint,
+    propose_iam_deactivate_key,
+    propose_iam_password_policy,
     propose_ingress,
     propose_ingress_restrict,
     propose_kms_key_rotation,
+    propose_lambda_revoke_public,
+    propose_rds_snapshot_private,
     propose_terraform,
 )
 from services.remediation_playbooks import (
@@ -826,6 +831,86 @@ async def agent_run(
                 "playbook_id": pid,
                 "summary": "Review the KMS key rotation proposal below before approving.",
             }
+        if pid == "rds_make_snapshot_private":
+            proposal = propose_rds_snapshot_private(
+                auto_playbook["resource_id"],
+                scan_data["scan_id"],
+                snapshot_type=auto_playbook.get("snapshot_type", "db"),
+                finding_id=issue["finding_id"],
+                resource_id=issue["resource_id"],
+                resource_type=issue["resource_type"],
+                rule=issue["rule"],
+                playbook_id=pid,
+            )
+            return {
+                **proposal,
+                "issue": issue,
+                "playbook_id": pid,
+                "summary": "Review the RDS/Aurora snapshot privacy proposal below before approving.",
+            }
+        if pid == "lambda_revoke_public_policy":
+            proposal = propose_lambda_revoke_public(
+                auto_playbook["resource_id"],
+                scan_data["scan_id"],
+                finding_id=issue["finding_id"],
+                resource_id=issue["resource_id"],
+                resource_type=issue["resource_type"],
+                rule=issue["rule"],
+                playbook_id=pid,
+            )
+            return {
+                **proposal,
+                "issue": issue,
+                "playbook_id": pid,
+                "summary": "Review the Lambda public statement removal proposal below before approving.",
+            }
+        if pid == "eks_restrict_public_endpoint":
+            proposal = propose_eks_restrict_endpoint(
+                auto_playbook["resource_id"],
+                scan_data["scan_id"],
+                admin_cidrs=auto_playbook.get("admin_cidrs"),
+                finding_id=issue["finding_id"],
+                resource_id=issue["resource_id"],
+                resource_type=issue["resource_type"],
+                rule=issue["rule"],
+                playbook_id=pid,
+            )
+            return {
+                **proposal,
+                "issue": issue,
+                "playbook_id": pid,
+                "summary": "Review the EKS public endpoint CIDR restriction proposal below before approving.",
+            }
+        if pid == "iam_enforce_password_policy":
+            proposal = propose_iam_password_policy(
+                scan_data["scan_id"],
+                finding_id=issue["finding_id"],
+                resource_id=issue["resource_id"],
+                resource_type=issue["resource_type"],
+                rule=issue["rule"],
+                playbook_id=pid,
+            )
+            return {
+                **proposal,
+                "issue": issue,
+                "playbook_id": pid,
+                "summary": "Review the IAM account password policy proposal below before approving.",
+            }
+        if pid == "iam_deactivate_stale_key":
+            proposal = propose_iam_deactivate_key(
+                auto_playbook["resource_id"],
+                scan_data["scan_id"],
+                finding_id=issue["finding_id"],
+                resource_type=issue["resource_type"],
+                rule=issue["rule"],
+                playbook_id=pid,
+            )
+            return {
+                **proposal,
+                "issue": issue,
+                "playbook_id": pid,
+                "summary": "Review the stale IAM access key deactivation proposal below before approving.",
+            }
         rendered = render_playbook(
             pid,
             resource_id=auto_playbook["resource_id"],
@@ -899,7 +984,7 @@ async def agent_run(
 
 @mcp.tool()
 def get_compliance_mapping(framework: str = "") -> dict:
-    """Return the deterministic compliance control catalog (CIS AWS v3.0 / SOC 2) for all 20 built-in rules."""
+    """Return the deterministic compliance control catalog (CIS AWS v3.0 / SOC 2) for all 28 built-in rules."""
     from services.compliance import get_compliance_catalog
     return get_compliance_catalog(framework=framework)
 
@@ -925,6 +1010,7 @@ async def propose_remediation_playbook(
     vpc_id: str = "",
     cidr_block: str = "",
     name_prefix: str = "",
+    snapshot_type: str = "",
     region: str = "",
     expected_account_id: str = "",
     idempotency_key: str = "",
@@ -941,6 +1027,8 @@ async def propose_remediation_playbook(
         vpc_id=vpc_id,
         cidr_block=cidr_block,
         name_prefix=name_prefix,
+        rule=rule,
+        snapshot_type=snapshot_type,
     )
     resolved_rule = (rule or rendered.get("rule") or "").strip()
     resolved_resource = rendered["resource_id"]
@@ -1002,6 +1090,81 @@ async def propose_remediation_playbook(
             idempotency_key,
             finding_id=finding_id,
             resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    if rendered["action_type"] == "rds_snapshot_private":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct RDS/Aurora snapshot remediation")
+        proposal = propose_rds_snapshot_private(
+            rendered["parameters"]["snapshot_id"],
+            scan_id,
+            snapshot_type=rendered["parameters"]["snapshot_type"],
+            idempotency_key=idempotency_key,
+            finding_id=finding_id,
+            resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    if rendered["action_type"] == "lambda_revoke_public":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct Lambda public policy remediation")
+        proposal = propose_lambda_revoke_public(
+            rendered["parameters"]["function_name"],
+            scan_id,
+            idempotency_key,
+            finding_id=finding_id,
+            resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    if rendered["action_type"] == "eks_restrict_endpoint":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct EKS endpoint remediation")
+        proposal = propose_eks_restrict_endpoint(
+            rendered["parameters"]["cluster_name"],
+            scan_id,
+            rendered["parameters"]["admin_cidrs"],
+            idempotency_key,
+            finding_id=finding_id,
+            resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    if rendered["action_type"] == "iam_password_policy":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct IAM password policy remediation")
+        proposal = propose_iam_password_policy(
+            scan_id,
+            idempotency_key,
+            finding_id=finding_id,
+            resource_id=resolved_resource,
+            resource_type=resolved_type,
+            rule=resolved_rule,
+            playbook_id=rendered["playbook_id"],
+        )
+        return {**proposal, "playbook_id": rendered["playbook_id"], "mode": rendered["mode"]}
+
+    if rendered["action_type"] == "iam_deactivate_key":
+        if not scan_id:
+            raise ValueError("scan_id is required for direct IAM access key remediation")
+        proposal = propose_iam_deactivate_key(
+            rendered["parameters"]["resource_id"],
+            scan_id,
+            idempotency_key,
+            finding_id=finding_id,
             resource_type=resolved_type,
             rule=resolved_rule,
             playbook_id=rendered["playbook_id"],

@@ -23,6 +23,12 @@ const PLAYBOOK_FIX_MAP = {
   KMS_KEY_ROTATION_DISABLED: { id: 'kms_enable_key_rotation', label: 'Review Enable KMS Rotation' },
   EBS_VOLUME_UNENCRYPTED: { id: 'ebs_enable_default_encryption', label: 'Review Enable EBS Default Encryption' },
   RDS_INSTANCE_PUBLIC: { id: 'rds_create_private_network', label: 'Review Private RDS Network Playbook' },
+  RDS_SNAPSHOT_PUBLIC: { id: 'rds_make_snapshot_private', label: 'Review Make Snapshot Private' },
+  RDS_CLUSTER_SNAPSHOT_PUBLIC: { id: 'rds_make_snapshot_private', label: 'Review Make Cluster Snapshot Private' },
+  LAMBDA_PUBLIC_POLICY: { id: 'lambda_revoke_public_policy', label: 'Review Revoke Public Lambda Policy' },
+  EKS_PUBLIC_ENDPOINT_UNRESTRICTED: { id: 'eks_restrict_public_endpoint', label: 'Review Restrict EKS Endpoint' },
+  IAM_PASSWORD_POLICY_WEAK: { id: 'iam_enforce_password_policy', label: 'Review Enforce Password Policy' },
+  IAM_ACCESS_KEY_STALE: { id: 'iam_deactivate_stale_key', label: 'Review Deactivate Stale Key' },
 }
 
 const EXPIRY_OPTIONS = [

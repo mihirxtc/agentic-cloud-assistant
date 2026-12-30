@@ -58,6 +58,10 @@ REGION_RE = re.compile(r"^[a-z]{2}(?:-[a-z]+)+-\d+$")
 SG_ID_RE = re.compile(r"^sg-[A-Za-z0-9_-]{1,64}$")
 VPC_ID_RE = re.compile(r"^vpc-[A-Za-z0-9_-]{1,64}$")
 KMS_KEY_ID_RE = re.compile(r"^[A-Za-z0-9:_-]{8,128}$")
+SNAPSHOT_ID_RE = re.compile(r"^[A-Za-z0-9:_-]{1,255}$")
+LAMBDA_NAME_RE = re.compile(r"^[A-Za-z0-9:_-]{1,140}$")
+EKS_CLUSTER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
+IAM_KEY_TARGET_RE = re.compile(r"^[A-Za-z0-9_+=,.@-]{1,64}/[A-Za-z0-9]{12,128}(?:\.\.\.)?$")
 PREFIX_RE = re.compile(r"^[a-z][a-z0-9-]{1,24}$")
 
 _SG_PORT_TO_RULE = {
@@ -160,6 +164,61 @@ PLAYBOOKS: dict[str, dict[str, Any]] = {
         "required_params": [],
         "optional_params": ["cidr_block", "name_prefix", "port"],
     },
+    "rds_make_snapshot_private": {
+        "playbook_id": "rds_make_snapshot_private",
+        "title": "Remove public 'all' restore permission from RDS/Aurora snapshot",
+        "mode": "direct_api",
+        "action_type": "rds_snapshot_private",
+        "rules": ["RDS_SNAPSHOT_PUBLIC", "RDS_CLUSTER_SNAPSHOT_PUBLIC"],
+        "resource_type": "RDS_SNAPSHOT",
+        "description": "Remove the public 'all' restore attribute from a manual RDS DB snapshot or Aurora DB cluster snapshot while preserving explicit private cross-account shares.",
+        "required_params": ["resource_id", "scan_id"],
+        "optional_params": ["snapshot_type"],
+    },
+    "lambda_revoke_public_policy": {
+        "playbook_id": "lambda_revoke_public_policy",
+        "title": "Revoke public wildcard Lambda resource-policy statement(s)",
+        "mode": "direct_api",
+        "action_type": "lambda_revoke_public",
+        "rules": ["LAMBDA_PUBLIC_POLICY"],
+        "resource_type": "LAMBDA_FUNCTION",
+        "description": "Remove reviewed unrestricted wildcard Principal '*' statements from a Lambda function resource policy via lambda:RemovePermission (requires explicit Sid and live RevisionId drift check).",
+        "required_params": ["resource_id", "scan_id"],
+        "optional_params": [],
+    },
+    "eks_restrict_public_endpoint": {
+        "playbook_id": "eks_restrict_public_endpoint",
+        "title": "Restrict EKS public Kubernetes API endpoint to admin CIDRs",
+        "mode": "direct_api",
+        "action_type": "eks_restrict_endpoint",
+        "rules": ["EKS_PUBLIC_ENDPOINT_UNRESTRICTED"],
+        "resource_type": "EKS_CLUSTER",
+        "description": "Narrow an active EKS cluster's publicAccessCidrs from 0.0.0.0/0 to explicitly approved IPv4 admin CIDRs while preserving endpointPrivateAccess.",
+        "required_params": ["resource_id", "scan_id"],
+        "optional_params": ["admin_cidrs"],
+    },
+    "iam_enforce_password_policy": {
+        "playbook_id": "iam_enforce_password_policy",
+        "title": "Enforce CIS baseline IAM account password policy",
+        "mode": "direct_api",
+        "action_type": "iam_password_policy",
+        "rules": ["IAM_PASSWORD_POLICY_WEAK"],
+        "resource_type": "IAM_ACCOUNT",
+        "description": "Update the IAM account password policy to require at least 14 characters, uppercase, lowercase, numbers, symbols, 24-password reuse prevention, and <=90-day rotation.",
+        "required_params": ["scan_id"],
+        "optional_params": ["resource_id"],
+    },
+    "iam_deactivate_stale_key": {
+        "playbook_id": "iam_deactivate_stale_key",
+        "title": "Deactivate stale IAM access key (reversible)",
+        "mode": "direct_api",
+        "action_type": "iam_deactivate_key",
+        "rules": ["IAM_ACCESS_KEY_STALE"],
+        "resource_type": "IAM_ACCESS_KEY",
+        "description": "Reversibly set an active IAM access key unused for 90+ days to Inactive (iam:UpdateAccessKey) after live staleness verification without deleting the key.",
+        "required_params": ["resource_id", "scan_id"],
+        "optional_params": [],
+    },
 }
 
 
@@ -218,6 +277,31 @@ def validate_admin_cidrs(
     if len(normalized) > 8:
         raise ValueError("At most 8 admin CIDRs may be authorized in a single playbook")
     return normalized
+
+
+def resolve_eks_admin_cidrs(
+    cidrs: list[str] | None,
+    *,
+    server_policy: dict[str, Any] | None = None,
+) -> list[str]:
+    """Resolve IPv4 admin CIDRs for EKS publicAccessCidrs.
+
+    Explicit caller-supplied CIDRs must be IPv4-only. When the caller omits
+    admin_cidrs, fall back to server resource_policy.admin_cidrs and keep only
+    IPv4 entries so mixed IPv4/IPv6 policy does not block the EKS playbook.
+    """
+    explicit = bool(cidrs)
+    validated = validate_admin_cidrs(cidrs, server_policy=server_policy)
+    ipv4_cidrs = [c for c in validated if ipaddress.ip_network(c).version == 4]
+    if explicit:
+        if not ipv4_cidrs or len(ipv4_cidrs) != len(validated):
+            raise ValueError("EKS publicAccessCidrs requires explicit non-world-open IPv4 admin CIDRs only")
+        return ipv4_cidrs
+    if not ipv4_cidrs:
+        raise ValueError(
+            "EKS publicAccessCidrs requires at least one IPv4 admin CIDR in runner resource_policy.admin_cidrs"
+        )
+    return ipv4_cidrs
 
 
 def list_playbooks(rule: str = "", *, policy: dict[str, Any] | None = None) -> list[dict[str, Any]]:
@@ -450,6 +534,8 @@ def render_playbook(
     vpc_id: str = "",
     cidr_block: str = "",
     name_prefix: str = "",
+    rule: str = "",
+    snapshot_type: str = "",
     policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Deterministically build and policy-validate a remediation playbook payload."""
@@ -655,6 +741,97 @@ def render_playbook(
             "policy_requirements": [],
         }
 
+    if pid == "rds_make_snapshot_private":
+        snap_id = (resource_id or "").strip()
+        if not SNAPSHOT_ID_RE.fullmatch(snap_id):
+            raise ValueError("resource_id must be a valid RDS or Aurora snapshot identifier")
+        clean_type = (snapshot_type or "").strip().lower()
+        if clean_type and clean_type not in ("db", "cluster"):
+            raise ValueError("snapshot_type must be 'db' or 'cluster'")
+        resolved_type = clean_type or ("cluster" if (rule or "").strip() == "RDS_CLUSTER_SNAPSHOT_PUBLIC" else "db")
+        resolved_rule = "RDS_CLUSTER_SNAPSHOT_PUBLIC" if resolved_type == "cluster" else "RDS_SNAPSHOT_PUBLIC"
+        resolved_res_type = "RDS_CLUSTER_SNAPSHOT" if resolved_type == "cluster" else "RDS_SNAPSHOT"
+        return {
+            "playbook_id": pid,
+            "mode": "direct_api",
+            "action_type": "rds_snapshot_private",
+            "resource_id": snap_id,
+            "resource_type": resolved_res_type,
+            "rule": resolved_rule,
+            "description": f"Remove public 'all' restore permission from {'Aurora cluster' if resolved_type == 'cluster' else 'RDS'} snapshot {snap_id}",
+            "hcl": None,
+            "parameters": {"snapshot_id": snap_id, "snapshot_type": resolved_type},
+            "policy_requirements": [],
+        }
+
+    if pid == "lambda_revoke_public_policy":
+        fn_name = (resource_id or "").strip()
+        if not LAMBDA_NAME_RE.fullmatch(fn_name):
+            raise ValueError("resource_id must be a valid Lambda function name")
+        return {
+            "playbook_id": pid,
+            "mode": "direct_api",
+            "action_type": "lambda_revoke_public",
+            "resource_id": fn_name,
+            "resource_type": "LAMBDA_FUNCTION",
+            "rule": "LAMBDA_PUBLIC_POLICY",
+            "description": f"Revoke public wildcard resource-policy statement(s) on Lambda function {fn_name}",
+            "hcl": None,
+            "parameters": {"function_name": fn_name},
+            "policy_requirements": [],
+        }
+
+    if pid == "eks_restrict_public_endpoint":
+        cluster_name = (resource_id or "").strip()
+        if not EKS_CLUSTER_RE.fullmatch(cluster_name):
+            raise ValueError("resource_id must be a valid EKS cluster name")
+        ipv4_cidrs = resolve_eks_admin_cidrs(admin_cidrs, server_policy=effective_policy)
+        return {
+            "playbook_id": pid,
+            "mode": "direct_api",
+            "action_type": "eks_restrict_endpoint",
+            "resource_id": cluster_name,
+            "resource_type": "EKS_CLUSTER",
+            "rule": "EKS_PUBLIC_ENDPOINT_UNRESTRICTED",
+            "description": f"Restrict EKS cluster {cluster_name} public endpoint to {', '.join(ipv4_cidrs)}",
+            "hcl": None,
+            "parameters": {"cluster_name": cluster_name, "admin_cidrs": ipv4_cidrs},
+            "policy_requirements": [],
+        }
+
+    if pid == "iam_enforce_password_policy":
+        account_id = str((identity or {}).get("account_id") or "")
+        target_res = (resource_id or (f"account:{account_id}" if account_id else "account-password-policy")).strip()
+        return {
+            "playbook_id": pid,
+            "mode": "direct_api",
+            "action_type": "iam_password_policy",
+            "resource_id": target_res,
+            "resource_type": "IAM_ACCOUNT",
+            "rule": "IAM_PASSWORD_POLICY_WEAK",
+            "description": "Enforce CIS baseline IAM account password policy (14+ chars, complexity, reuse & rotation)",
+            "hcl": None,
+            "parameters": {"resource_id": target_res},
+            "policy_requirements": [],
+        }
+
+    if pid == "iam_deactivate_stale_key":
+        target = (resource_id or "").strip()
+        if not IAM_KEY_TARGET_RE.fullmatch(target):
+            raise ValueError("resource_id must be '<username>/<key_id>' (for example, alice/AKIA...)")
+        return {
+            "playbook_id": pid,
+            "mode": "direct_api",
+            "action_type": "iam_deactivate_key",
+            "resource_id": target,
+            "resource_type": "IAM_ACCESS_KEY",
+            "rule": "IAM_ACCESS_KEY_STALE",
+            "description": f"Reversibly deactivate stale IAM access key {target}",
+            "hcl": None,
+            "parameters": {"resource_id": target},
+            "policy_requirements": [],
+        }
+
     raise ValueError(f"Unsupported playbook: {meta['playbook_id']}")
 
 
@@ -692,6 +869,38 @@ def select_auto_playbook_for_finding(
     if rule == "KMS_KEY_ROTATION_DISABLED" and KMS_KEY_ID_RE.fullmatch(resource_id):
         return {
             "playbook_id": "kms_enable_key_rotation",
+            "resource_id": resource_id,
+        }
+    if rule in ("RDS_SNAPSHOT_PUBLIC", "RDS_CLUSTER_SNAPSHOT_PUBLIC") and SNAPSHOT_ID_RE.fullmatch(resource_id):
+        return {
+            "playbook_id": "rds_make_snapshot_private",
+            "resource_id": resource_id,
+            "snapshot_type": "cluster" if rule == "RDS_CLUSTER_SNAPSHOT_PUBLIC" else "db",
+        }
+    if rule == "LAMBDA_PUBLIC_POLICY" and LAMBDA_NAME_RE.fullmatch(resource_id):
+        return {
+            "playbook_id": "lambda_revoke_public_policy",
+            "resource_id": resource_id,
+        }
+    if rule == "EKS_PUBLIC_ENDPOINT_UNRESTRICTED" and EKS_CLUSTER_RE.fullmatch(resource_id):
+        ipv4_admin = [
+            c for c in effective_policy.get("admin_cidrs", [])
+            if ipaddress.ip_network(c, strict=False).version == 4
+        ]
+        if ipv4_admin:
+            return {
+                "playbook_id": "eks_restrict_public_endpoint",
+                "resource_id": resource_id,
+                "admin_cidrs": ipv4_admin,
+            }
+    if rule == "IAM_PASSWORD_POLICY_WEAK":
+        return {
+            "playbook_id": "iam_enforce_password_policy",
+            "resource_id": resource_id,
+        }
+    if rule == "IAM_ACCESS_KEY_STALE" and IAM_KEY_TARGET_RE.fullmatch(resource_id):
+        return {
+            "playbook_id": "iam_deactivate_stale_key",
             "resource_id": resource_id,
         }
     return None
@@ -1208,6 +1417,14 @@ def _verify_target_rule(
             vpc_cfg = cluster.get("resourcesVpcConfig") if isinstance(cluster, dict) else None
             if not isinstance(vpc_cfg, dict):
                 raise ValueError("Invalid EKS describe_cluster response")
+            cluster_status = str(cluster.get("status") or "")
+            if cluster_status and cluster_status.upper() != "ACTIVE":
+                return (
+                    "verification_incomplete",
+                    [],
+                    [],
+                    f"EKS cluster {resource_id} is in '{cluster_status}' state; wait until ACTIVE before verifying endpoint restriction.",
+                )
             endpoint_public = vpc_cfg.get("endpointPublicAccess")
             raw_cidrs = vpc_cfg.get("publicAccessCidrs")
             if endpoint_public is False:
