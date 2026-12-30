@@ -166,6 +166,45 @@ credentials in `backend/.env`:
 }
 ```
 
+   Full scans cover 13 services (EC2, S3, IAM, security groups, VPCs, EBS, RDS/Aurora,
+   CloudTrail, KMS, Lambda, EKS, Secrets Manager, GuardDuty). Lambda Function URL
+   inspection requires `lambda:ListFunctionUrlConfigs` so alias and version URLs
+   are visible, not only `$LATEST`. Secrets Manager inspection uses `ListSecrets`
+   / `DescribeSecret` only; do **not** grant `secretsmanager:GetSecretValue`.
+
+   Optional write permissions for guarded playbooks (not required for Test Cases
+   1–8, which mutate only the disposable security group and S3 bucket):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "OptionalGuardedPlaybookWrites",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:AuthorizeSecurityGroupIngress",
+        "ec2:EnableEbsEncryptionByDefault",
+        "kms:EnableKeyRotation",
+        "rds:ModifyDBSnapshotAttribute",
+        "rds:ModifyDBClusterSnapshotAttribute",
+        "lambda:RemovePermission",
+        "eks:UpdateClusterConfig",
+        "eks:DescribeUpdate",
+        "iam:UpdateAccountPasswordPolicy",
+        "iam:UpdateAccessKey"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
+```
+
+   Attach this statement only in the disposable sandbox account, and only when
+   exercising those playbooks. Keep digest-bound approval, target locks and
+   CloudTrail review in place. Never grant these writes in a production account
+   for this acceptance run.
+
 4. **Second restricted policy for Test Case 3 (Denied permissions / partial scan):**
    Prepare an inline deny (or second temporary role) that adds:
 

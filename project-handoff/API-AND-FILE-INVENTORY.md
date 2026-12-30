@@ -1,5 +1,7 @@
 # Exact API and repository inventory
 
+> **Historical snapshot.** Extracted from the 9 October 2026 working tree (31 MCP tools, 7 security rules, JSON execution log). Current `main` registers 54 MCP tools in `backend/services/rbac.py`, scans 13 AWS services with 28 deterministic rules, and stores state in SQLite schema v8. Use the live source and [status.md](../status.md) for current signatures and counts.
+
 Source: tracked working-tree files, 9 October 2026. Demo password redacted in export. Signatures below are statically extracted, not proof the server imports or starts successfully.
 
 ## MCP tools

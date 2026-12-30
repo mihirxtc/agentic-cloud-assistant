@@ -122,8 +122,9 @@ Open **`http://localhost:5173`** in your browser and sign in as **`admin`**.
    (**Groq**, **Anthropic**, or **Ollama** → `qwen3.5:4b`).
 
 At this point these features are live:
-- **Infrastructure** (`Refresh Scan`) — EC2, S3, IAM, Security Groups, VPCs, EBS, RDS, CloudTrail
-- **Security** (`Run Scan`) — 14 deterministic rules, scoped health score, finding acknowledgement/suppression lifecycle, LLM summary
+- **Infrastructure** (`Refresh Scan`) — EC2, S3, IAM, Security Groups, VPCs, EBS, RDS/Aurora, CloudTrail, KMS, Lambda, EKS, Secrets Manager, GuardDuty
+- **Security** (`Run Scan`) — 28 deterministic rules, scoped health score, CIS AWS v3.0 / SOC 2 rollups, finding acknowledgement/suppression lifecycle, LLM summary
+- **Security Agent / playbooks** — 13 guarded remediation playbooks with digest-bound approval and target-specific `verify_remediation`
 - **Cost** (`Load Data`) — UTC month-to-date spend & completed-month comparison
 - **Chat** — Natural-language Q&A backed by live AWS context + RAG
 - **Knowledge Base (RAG)** — Upload/replace PDFs & text docs, filtered semantic queries

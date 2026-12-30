@@ -1,7 +1,7 @@
 # Project improvement plan
 
 Goal: secure, accurate, recoverable AWS scan → assess → propose → approve → execute workflow.
-Default: single operator, Docker Compose, one configured AWS account.
+Default: Docker Compose, one configured AWS account, with optional multi-user RBAC, OIDC/SSO and cross-account `sts:AssumeRole`. Current `main` scans 13 AWS services with 28 deterministic rules and remediates through 13 guarded playbooks.
 
 ## Ordered checklist
 - [x] 1. Establish locked dependencies, development tools, baseline checks and CI.
@@ -15,23 +15,15 @@ Default: single operator, Docker Compose, one configured AWS account.
 - [x] 9. Correct filtered RAG retrieval and document replacement; evaluate retrieval; correct health scoring and cost periods. Published as 13523de; see the validation and unrelated local Ollama-test caveat below.
 - [ ] 10. Update integration tests, exercise mocked end-to-end workflow, redact logs, document setup/backups/recovery; verify real changes only in a sandbox account.
 
-Step 10 is **in progress as of 14 November 2026**. The first increment adds
-authenticated offline workflow coverage and bounded worker diagnostics. The
-first-increment verification: 350 backend tests passed, 2 optional Chroma checks skipped; seven
-frontend test files and 12 launcher tests passed. See the latest checkpoint at
-the top of status.md. The second increment adds four real loopback API/worker
-process-restart and cold-file-restore cases, including missing-plan refusal and
-killed-worker outcome reconciliation, with fake external services. It also fixes
-the stale interruption error on successfully reconciled jobs. Final backend
-verification for that increment: **354 passed, 2 optional Chroma checks skipped**.
-The third increment adds two passing Chromium login/review/recovery workflows,
-real-Chroma cold-copy/journal recovery (20 knowledge/restore checks passed),
-accessible login/job semantics, a reconciled-completion timeline event, and
-dedicated browser/vector CI jobs. Actual Compose-volume/runner recovery is blocked
-locally by Docker socket permissions. Production model/runtime, newly configured
-remote CI, broader legacy-test/log review and sandbox-account validation remain;
-the checklist item is deliberately not marked complete. See status.md for the
-latest full-suite result.
+Step 10 implementation work after 14 November 2026 landed mocked workflow tests,
+process-recovery cases, Chromium acceptance, real-Chroma restore, centralized log
+redaction, bounded job-result retention, Compose five-volume restore rehearsal,
+and live P0.4 AI/RAG verification. Later phases on `main` added 13-service / 28-rule
+scanning, CIS AWS v3.0 / SOC 2 mapping, 13 guarded playbooks, RBAC/OIDC and
+cross-account schedules. The checklist item stays open because live disposable
+sandbox AWS acceptance (`P0.3`) and the clean-host `v1.0.0` rehearsal (`P1.4`)
+are still outstanding. Dated increment notes below are historical. See status.md
+for the current `main` baseline.
 
 ## Acceptance
 Unauthenticated operations blocked; incomplete scans never appear clean; repeated approvals rejected transactionally; isolated Terraform; container replacement preserves data; remediation verified by rescan.
