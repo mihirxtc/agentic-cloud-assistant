@@ -98,7 +98,7 @@ credentials in `backend/.env`:
         "lambda:ListFunctions",
         "lambda:GetPolicy",
         "lambda:GetFunctionConfiguration",
-        "lambda:GetFunctionUrlConfig",
+        "lambda:ListFunctionUrlConfigs",
         "eks:ListClusters",
         "eks:DescribeCluster",
         "secretsmanager:ListSecrets",

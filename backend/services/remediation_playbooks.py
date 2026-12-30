@@ -1305,36 +1305,23 @@ def _verify_target_rule(
 
     if rule == "LAMBDA_FUNCTION_URL_PUBLIC":
         client = connection.client("lambda", region_name=region)
-        try:
-            url_resp = client.get_function_url_config(FunctionName=resource_id)
-            if not isinstance(url_resp, dict):
-                raise ValueError("Invalid Lambda get_function_url_config response")
-            auth_type = url_resp.get("AuthType")
-            if not isinstance(auth_type, str) or not auth_type.strip():
-                raise ValueError("Invalid Lambda Function URL AuthType")
-            has_public_url = auth_type.strip().upper() == "NONE"
-        except ClientError as error:
-            if error.response.get("Error", {}).get("Code") == "ResourceNotFoundException":
-                has_public_url = False
-                auth_type = None
-            else:
-                return (
-                    "verification_incomplete",
-                    [],
-                    [{"operation": "get_function_url_config", **scanner._error(error)}],
-                    f"Lambda Function URL inspection failed for {resource_id}.",
-                )
-        except Exception as error:
+        inspection = scanner.inspect_lambda_function_urls(client, resource_id)
+        if inspection["errors"] or inspection["has_public_function_url"] is None:
             return (
                 "verification_incomplete",
                 [],
-                [{"operation": "get_function_url_config", **scanner._error(error)}],
+                inspection["errors"] or [{
+                    "operation": "list_function_url_configs",
+                    "code": "InvalidFunctionUrlConfig",
+                    "message": "AWS inspection failed; check permissions and retry.",
+                }],
                 f"Lambda Function URL inspection failed for {resource_id}.",
             )
         lambda_data = {"status": "ok", "functions": [{
             "name": resource_id,
-            "has_public_function_url": has_public_url,
-            "function_url_auth_type": auth_type,
+            "has_public_function_url": inspection["has_public_function_url"],
+            "function_url_auth_type": inspection["function_url_auth_type"],
+            "function_url_qualifiers": inspection["function_url_qualifiers"],
         }]}
         remaining = check_lambda_function_url_public(lambda_data, account_id=account_id, region=region)
         if remaining:

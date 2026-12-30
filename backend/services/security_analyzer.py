@@ -1155,6 +1155,7 @@ def check_lambda_function_url_public(lambda_data: dict, account_id: str = "", re
                         "function_name": fn_name,
                         "function_arn": fn.get("arn"),
                         "function_url_auth_type": fn.get("function_url_auth_type") or "NONE",
+                        "function_url_qualifiers": list(fn.get("function_url_qualifiers") or []),
                     },
                 )
             )

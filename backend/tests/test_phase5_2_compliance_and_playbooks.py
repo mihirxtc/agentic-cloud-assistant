@@ -161,6 +161,14 @@ def test_all_twenty_rules_mapped_to_compliance_controls():
 
     assert TOOL_MIN_ROLE["get_compliance_mapping"] == "viewer"
 
+    versioning_map = compliance.RULE_COMPLIANCE_MAP["S3_BUCKET_VERSIONING_DISABLED"]
+    assert versioning_map["CIS_AWS_3_0"] == ()
+    assert versioning_map["SOC2"] == ("A1.2",)
+    versioning_controls = compliance.controls_for_rule("S3_BUCKET_VERSIONING_DISABLED")
+    assert {(c["framework"], c["control_id"]) for c in versioning_controls} == {("SOC2", "A1.2")}
+    cis_controls = {c["control_id"] for c in catalog["frameworks"]["CIS_AWS_3_0"]["controls"]}
+    assert "2.1.2" not in cis_controls
+
 
 def test_compliance_rollup_complete_partial_not_applicable_and_suppressed():
     # 1. Clean complete scan: applicable controls pass, empty resource rules are not_applicable

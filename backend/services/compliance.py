@@ -81,11 +81,6 @@ CONTROLS: dict[str, dict[str, dict[str, str]]] = {
             "title": "Ensure IAM and resource policies enforce least privilege without public wildcards",
             "section": "Identity and Access Management",
         },
-        "2.1.2": {
-            "control_id": "2.1.2",
-            "title": "Ensure S3 bucket versioning and deletion protection are enabled",
-            "section": "Storage",
-        },
         "2.1.4": {
             "control_id": "2.1.4",
             "title": "Ensure that S3 buckets are configured with Block Public Access",
@@ -183,8 +178,9 @@ CONTROLS: dict[str, dict[str, dict[str, str]]] = {
 
 # Explicit mapping for all 28 built-in deterministic rules (validated against RULE_WEIGHTS).
 # Rules without a direct CIS AWS Foundations v3.0 control (e.g., Lambda runtime EOL,
-# EKS cluster controls, S3 default encryption, Secrets Manager rotation, GuardDuty) are
-# mapped honestly to SOC 2 without fabricating CIS AWS v3.0 control IDs.
+# EKS cluster controls, S3 default encryption, S3 bucket versioning, Secrets Manager
+# rotation, GuardDuty) are mapped honestly to SOC 2 without fabricating CIS AWS v3.0
+# control IDs. CIS AWS v3.0.0 2.1.2 is MFA Delete (S3.20), not bucket versioning.
 RULE_COMPLIANCE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
     "IAM_ROOT_NO_MFA": {
         "CIS_AWS_3_0": ("1.5",),
@@ -215,7 +211,7 @@ RULE_COMPLIANCE_MAP: dict[str, dict[str, tuple[str, ...]]] = {
         "SOC2": ("CC6.7",),
     },
     "S3_BUCKET_VERSIONING_DISABLED": {
-        "CIS_AWS_3_0": ("2.1.2",),
+        "CIS_AWS_3_0": (),
         "SOC2": ("A1.2",),
     },
     "EBS_VOLUME_UNENCRYPTED": {

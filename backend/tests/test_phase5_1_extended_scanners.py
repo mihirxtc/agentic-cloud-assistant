@@ -156,13 +156,12 @@ def test_scan_lambda_policies_conditions_and_runtimes(mock_clients):
             {"FunctionName": "fn-image", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-image", "PackageType": "Image", "Role": role_arn},
             {"FunctionName": "fn-denied", "FunctionArn": f"arn:aws:lambda:{REGION}:{ACCOUNT}:function:fn-denied", "Runtime": "python3.12", "PackageType": "Zip", "Role": role_arn},
         ]}],
+        "list_function_url_configs": [{"FunctionUrlConfigs": []}],
     })
     _paginate(iam, {
         "list_attached_role_policies": lambda **kw: iter([{"AttachedPolicies": []}]),
         "list_role_policies": lambda **kw: iter([{"PolicyNames": []}]),
     })
-    lam.get_function_url_config.side_effect = _denied("ResourceNotFoundException", "GetFunctionUrlConfig")
-
     def get_policy(FunctionName):
         if FunctionName == "fn-public":
             return {"Policy": json.dumps({
