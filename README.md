@@ -2,11 +2,11 @@
 
 AI-powered web dashboard and MCP server for AWS infrastructure management.
 
-- **Scan** AWS resources (EC2, S3, IAM, VPC, security groups).
-- **Assess** security posture with a check-based health score.
-- **Report** month-to-date and historical AWS costs.
+- **Scan** 13 AWS services (EC2, S3, IAM, security groups, VPC, EBS, RDS/Aurora, CloudTrail, KMS, Lambda, EKS, Secrets Manager, GuardDuty).
+- **Assess** security posture with 28 deterministic rules, a check-based health score, and CIS AWS v3.0 / SOC 2 control rollups.
+- **Report** month-to-date and historical AWS costs, optional forecasts/budgets, and idle-resource signals.
 - **Ask** security questions backed by a RAG knowledge base.
-- **Apply** Terraform changes in isolated containers after human approval.
+- **Remediate** with 13 guarded playbooks, then apply Terraform changes in isolated containers after human approval.
 
 ## Architecture
 
@@ -92,14 +92,14 @@ Key variables in backend/.env (see backend/.env.example for all options):
 (cd backend && python -m pytest)
 (cd frontend && npm run lint && npm test && npm run build)
 
-All unit tests run offline without AWS or LLM calls. For end-to-end browser and Chroma acceptance tests, see docs/operations.md.
+The default backend suite is registered in `backend/pytest.ini`, including the Phase 5.1 / 5.2 / 6.1 / 6.2 scanner, compliance and playbook modules. All unit tests run offline without AWS or LLM calls. For end-to-end browser and Chroma acceptance tests, see docs/operations.md.
 
 ## Project Structure
 
 backend/
   main.py, http_app.py   FastAPI entry point
   mcp_server.py          MCP server (HTTP / stdio)
-  services/              AWS, security, cost, auth, jobs, Terraform
+  services/              AWS scanners, security, compliance, playbooks, cost, auth, jobs, Terraform
   rag/                   Knowledge base and retrieval
   runner/                Isolated Terraform runner & job image
   tests/                 Offline test suite

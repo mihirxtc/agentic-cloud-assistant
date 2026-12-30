@@ -1,6 +1,37 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **28 December 2026** (UTC).
+Updated: **30 December 2026** (UTC).
+
+## Current position — 30 December 2026
+
+`main` at `4c5a550` includes Steps 1–9, P0.1/P0.2/P0.4, P1.1–P1.3, Phases 0–4, Phase 5.1–5.2, Phase 6.1–6.2, and the PR #26 / PR #27 review fixes.
+
+- **Read-only scanners:** 13 AWS services (`ec2`, `s3`, `iam`, `security_groups`, `vpc`, `ebs`, `rds`, `cloudtrail`, `kms`, `lambda`, `eks`, `secrets_manager`, `guardduty`) and **28** deterministic rules in `RULE_WEIGHTS`.
+- **Compliance:** all 28 rules map to CIS AWS Foundations Benchmark v3.0 (17 controls) and/or SOC 2 (`CC6.1`, `CC6.2`, `CC6.3`, `CC6.6`, `CC6.7`, `CC7.1`, `CC7.2`, `A1.2`). `S3_BUCKET_VERSIONING_DISABLED` maps to SOC 2 `A1.2` only; CIS AWS v3.0.0 `2.1.2` is MFA Delete, not bucket versioning.
+- **Lambda Function URLs:** scanning and `verify_remediation` list every Function URL config, including aliases and versions, via `lambda:ListFunctionUrlConfigs`.
+- **Playbooks:** 13 deterministic playbooks, including the five Phase 6.2 direct-API playbooks. EKS public-endpoint restriction waits for asynchronous `UpdateClusterConfig`, invalidates on `endpointPrivateAccess` drift, and falls back to IPv4-only server `admin_cidrs`.
+- **IAM:** sandbox read-only policy includes `lambda:ListFunctionUrlConfigs` and omits `secretsmanager:GetSecretValue`. Optional playbook write actions are listed in `docs/sandbox-acceptance.md`.
+- **Tests:** `backend/pytest.ini` registers the Phase 5.1, 5.2, 6.1 and 6.2 suites in the default offline `python -m pytest` run. SQLite remains schema **v8**. MCP tools remain explicitly mapped in `TOOL_MIN_ROLE` (**54** tools).
+- **Remaining v1 gates:** live sandbox AWS acceptance (`P0.3`) and clean-host release rehearsal plus `v1.0.0` tagging (`P1.4`). Post-v1 backlog: Phase 5.3, 5.4 and 6.3.
+- **Docs sync verification (30 December 2026):** `cd backend && ../.venv/bin/python -m pytest -q` → **488 passed, 4 skipped**.
+
+## Review fixes: Lambda alias Function URLs and CIS 2.1.2 mapping (PR #27) — 30 December 2026
+
+Merged PR #27 (`c2d8974`, merge `4c5a550`) after Phase 6.1/6.2:
+
+- **Lambda alias Function URLs (`backend/services/aws_scanner.py`, `backend/services/remediation_playbooks.py`):** `GetFunctionUrlConfig` without a qualifier inspects only `$LATEST`. Scanning and targeted verification now paginate `list_function_url_configs` so a public (`AuthType=NONE`) alias or version URL is detected even when `$LATEST` has no Function URL. Qualifiers and per-URL metadata are recorded; `ResourceNotFoundException` means no URLs; access-denied or malformed responses remain unknown (`None`).
+- **CIS mapping (`backend/services/compliance.py`):** removed the inaccurate CIS `2.1.2` mapping from `S3_BUCKET_VERSIONING_DISABLED`. In CIS AWS Foundations Benchmark v3.0.0, `2.1.2` is MFA Delete (`S3.20`). The rule remains mapped to SOC 2 `A1.2`.
+- **IAM docs:** `docs/sandbox-acceptance.md` now requires `lambda:ListFunctionUrlConfigs`.
+- **Tests:** Phase 5.1 / 5.2 / 6.1 / 6.2 modules stay registered in `backend/pytest.ini`. PR #27 recorded **488 passed, 4 skipped**.
+
+## Review fixes: EKS playbook drift, async updates and IPv4 admin CIDRs (PR #26) — 30 December 2026
+
+Merged PR #26 (`63ffd8a`, merge `6ccdf1f`) on top of Phase 6.2:
+
+- **`endpointPrivateAccess` drift:** pre-apply verification invalidates `eks_restrict_endpoint` if private endpoint access changed after review, so `UpdateClusterConfig` cannot silently revert a post-review toggle.
+- **Async `UpdateClusterConfig`:** after dispatch, the action polls `describe_update` / `describe_cluster` with a bounded timeout. Success requires update `Successful` and cluster `ACTIVE` with the reviewed CIDRs. Failed/cancelled updates are `failed`; a still-running update is `uncertain`. `verify_remediation` returns `verification_incomplete` while the cluster is `UPDATING`.
+- **Mixed IPv4/IPv6 server `admin_cidrs`:** when the caller omits `admin_cidrs`, EKS fallback keeps only IPv4 policy CIDRs and rejects only if none remain. Explicit caller-supplied IPv6 CIDRs are still rejected.
+- **Tests:** Phase 5/6 modules were registered in `backend/pytest.ini`. PR #26 recorded **487 passed, 4 skipped**.
 
 ## Expanded Guarded Direct-API Remediation Playbooks (Phase 6.2) — 28 December 2026
 
@@ -84,8 +115,8 @@ Implemented Phase 5.1 on branch `phase-5-1-extended-aws-scanners` (from `main` `
 
 ## Cross-machine resume checkpoint — 14 December 2026
 
-- **Latest merged `main` baseline:** `c41b8fc` (Phase 4.1 merged at `832f7be`, Phase 4.2 merged at `c41b8fc`).
-- **Roadmap completion:** Steps 1–9, P0.1/P0.2/P0.4, P1.1–P1.3, Phases 0–2 hardening, Phase 3 (3.1–3.3), and Phase 4 (4.1–4.2) are **all implemented and merged on `main`**.
+- **Latest merged `main` baseline:** `4c5a550` (Phase 6.1 merged at `18c102c`, Phase 6.2 + PR #26 at `6ccdf1f`, PR #27 at `4c5a550`).
+- **Roadmap completion:** Steps 1–9, P0.1/P0.2/P0.4, P1.1–P1.3, Phases 0–2 hardening, Phase 3 (3.1–3.3), Phase 4 (4.1–4.2), Phase 5.1–5.2, and Phase 6.1–6.2 (including PR #26 / PR #27 review fixes) are **all implemented and merged on `main`**.
 - **Database schema:** SQLite schema **v8** (`executions`, `metadata`, `sessions` w/ role & auth_source, `login_attempts`, `scans`, `action_requests`, `action_locks`, `action_events`, `jobs`, `job_requests`, `finding_states`, `users`, `audit_events`, `oidc_states`, `aws_accounts`, `scheduled_jobs`, `notification_deliveries`).
 - **Next machine startup:**
   ```bash

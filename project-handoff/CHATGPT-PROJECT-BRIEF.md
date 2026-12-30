@@ -1,5 +1,7 @@
 # Agentic Cloud Assistant — prototype handoff
 
+> **Historical snapshot.** Prepared on 9 October 2026 from repository HEAD `78f88bf`. The findings, tool signatures and “not implemented” lists below describe that prototype and are retained for audit history. Current `main` (30 December 2026) has moved on: see [status.md](../status.md), [todo.md](../todo.md), [README.md](../README.md) and [docs/operations.md](../docs/operations.md) for the live 13-service / 28-rule / 13-playbook system and remaining release gates.
+
 Prepared from the repository on 9 October 2026. Repository HEAD at inspection: `78f88bf` (README file removed). This describes the working-tree source, not a deployed system. Model names and dependency versions below are values in the repository, not statements about current vendor availability.
 
 ## How to use this package

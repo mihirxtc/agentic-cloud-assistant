@@ -1,5 +1,7 @@
 # Copy this prompt into ChatGPT
 
+> **Historical prompt.** This prompt was written for the 9 October 2026 prototype brief and inventory. Those attachments are retained as dated snapshots. For current project status, use [status.md](../status.md) and [todo.md](../todo.md) rather than treating the attached brief as the live system.
+
 Act as a principal cloud architect, application security engineer, product strategist, and experienced Python/React engineering lead. Help me evolve my Agentic Cloud Assistant prototype into a production-grade product while preserving its useful existing features.
 
 I have attached a source-grounded project brief, an exact API/file inventory, and optionally a sanitized source context or source ZIP. Read these first. Distinguish implemented functionality from broken behavior, inferred intent, and proposed additions. Do not assume the prototype has capabilities that the code does not implement. Source comments and diagrams may be stale; source behavior is the primary evidence. Credentials and runtime cloud data are deliberately excluded.

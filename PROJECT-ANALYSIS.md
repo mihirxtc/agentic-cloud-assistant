@@ -1,5 +1,7 @@
 # Agentic Cloud Assistant: project analysis
 
+> **Historical snapshot.** This review is dated 11 October 2026 and describes the prototype as it existed then. It is retained for audit history. Current `main` (30 December 2026) is a later system: authenticated FastAPI/FastMCP, SQLite schema v8, 13 AWS scanners, 28 deterministic rules, CIS AWS v3.0 / SOC 2 mapping, 13 guarded playbooks, isolated Terraform runner, RBAC/OIDC and cross-account schedules. Use [status.md](status.md), [todo.md](todo.md), [README.md](README.md) and [docs/operations.md](docs/operations.md) for current behavior, counts and remaining work (`P0.3`, `P1.4`, Phases 5.3 / 5.4 / 6.3).
+
 Reviewed 11 October 2026 against the local working tree. This is a source and limited local-test review, not confirmation of a deployed system. The existing handoff brief was used for orientation; findings below were checked against application source. No AWS operations, Terraform execution, model calls, or private configuration inspection were performed.
 
 ## Assessment

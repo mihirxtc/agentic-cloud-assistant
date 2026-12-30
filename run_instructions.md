@@ -79,7 +79,7 @@ Open **http://localhost:5173** if the browser does not open automatically. Log i
 
 1. Open Settings and select your region and configured model.
 2. Verify the displayed AWS account and region.
-3. Run an infrastructure scan, then a security assessment.
+3. Run an infrastructure scan across the 13 supported AWS services, then a security assessment (28 deterministic rules, CIS AWS v3.0 / SOC 2 rollups).
 4. Use **Background Jobs** to view progress and reopen saved results.
 5. Load costs or try a knowledge-base query.
 

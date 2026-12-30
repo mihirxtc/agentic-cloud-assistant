@@ -41,7 +41,7 @@ This repository is developed across **two machines** (macOS MacBook and Omarchy 
 
 Run the relevant checks after changes:
 
-- **Backend:** `cd backend && ../.venv/bin/python -m pytest -q`
+- **Backend:** `cd backend && ../.venv/bin/python -m pytest -q` (default suite is `backend/pytest.ini`, including Phase 5.1/5.2/6.1/6.2 modules)
 - **Launcher / restore scripts:** `.venv/bin/python -m unittest discover -s scripts/tests -v`
 - **Frontend:** `cd frontend && npm run lint && npm test && npm run build`
 - **Hygiene:** `git diff --check`

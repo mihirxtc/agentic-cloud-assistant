@@ -105,14 +105,15 @@ python -m pytest
 uv pip check
 ```
 
-The default suite tests security rules, mocked Ollama interactions, SQLite
-migration/recovery/concurrency, and real HTTP/MCP routing with a stubbed knowledge
-base. It also tests filtered retrieval, replacement rollback, scoring and billing periods
-without an embedding download. Optional pinned-Chroma acceptance tests skip when
-Chroma is not installed. It makes no AWS or model-service calls. Legacy RAG functional tests use the live knowledge-base
-singleton and embedding model; the existing RAG HTTP tests target obsolete
-routes. They are excluded from default discovery pending the planned RAG test
-update. Do not run these suites against production data.
+The default suite is selected by `backend/pytest.ini`. It tests security rules,
+scan coverage, Phase 3.1–6.2 scanners/playbooks/compliance/RBAC, mocked Ollama
+interactions, SQLite migration/recovery/concurrency, real HTTP/MCP routing with a
+stubbed knowledge base, filtered retrieval, replacement rollback, scoring and
+billing periods without an embedding download. Optional pinned-Chroma acceptance
+tests skip when Chroma is not installed. It makes no AWS or model-service calls.
+The RAG functional and integration suites now run against isolated temporary
+knowledge bases and current authenticated routes; they remain part of default
+discovery. Do not run these suites against production data.
 
 ```bash
 cd frontend
@@ -458,14 +459,22 @@ assessments. Agent remediation stops before generation/planning when coverage is
 incomplete. Re-scan feedback does not claim an individual fix is confirmed solely
 because the total finding count is zero.
 
-S3 inspects paginated bucket inventory, bucket ACLs, policy public status, and
-bucket/account public-access blocks. It checks both AllUsers and AuthenticatedUsers
-grants. It does not enumerate object ACLs, access points or organization controls,
-or test anonymous object reads. A finding identifies public configuration within
-that scope, rather than asserting every object is readable. Account block checks
-require `s3:GetAccountPublicAccessBlock`; bucket details require
-`s3:GetBucketPublicAccessBlock`, `s3:GetBucketAcl`, and `s3:GetBucketPolicyStatus`.
-Denied calls produce partial coverage rather than an assumed private bucket.
+Full scans cover 13 services: EC2, S3, IAM, security groups, VPCs, EBS, RDS/Aurora,
+CloudTrail, KMS, Lambda, EKS, Secrets Manager and GuardDuty. Assessment then
+evaluates 28 deterministic rules and, when coverage is complete, CIS AWS v3.0 /
+SOC 2 control rollups. `S3_BUCKET_VERSIONING_DISABLED` maps to SOC 2 `A1.2` only;
+CIS AWS v3.0.0 `2.1.2` is MFA Delete and is not used for bucket versioning.
+
+S3 inspects paginated bucket inventory, bucket ACLs, policy public status,
+bucket/account public-access blocks, default encryption and versioning. It checks
+both AllUsers and AuthenticatedUsers grants. It does not enumerate object ACLs,
+access points or organization controls, or test anonymous object reads. A finding
+identifies public configuration within that scope, rather than asserting every
+object is readable. Account block checks require `s3:GetAccountPublicAccessBlock`;
+bucket details require `s3:GetBucketPublicAccessBlock`, `s3:GetBucketAcl`,
+`s3:GetBucketPolicyStatus`, `s3:GetEncryptionConfiguration` and
+`s3:GetBucketVersioning`. Denied calls produce partial coverage rather than an
+assumed private, encrypted or versioned bucket.
 [AWS public-access block semantics](https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html)
 explain why `BlockPublicPolicy` alone does not suppress an existing public policy.
 
@@ -477,6 +486,23 @@ observed ENI associations; no association does not prove deletion is safe.
 See [AWS security-group rule semantics](https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html).
 IAM console inactivity uses an observed old login or a never-used user created
 more than 90 days ago; it does not establish inactivity of programmatic access.
+
+Lambda Function URL inspection paginates `lambda:ListFunctionUrlConfigs` so public
+(`AuthType=NONE`) URLs on `$LATEST`, aliases and versions are all visible.
+`GetFunctionUrlConfig` without a qualifier inspects only `$LATEST`. Secrets Manager
+scans read rotation metadata only and never call `GetSecretValue`. GuardDuty
+inspection reports whether the selected region has an enabled detector; it does
+not ingest individual threat findings.
+
+Reviewed remediation uses 13 deterministic playbooks (`list_remediation_playbooks`
+/ `propose_remediation_playbook`). Direct-API playbooks cover public SG ingress,
+KMS key rotation, regional EBS default encryption, RDS/Aurora public snapshot
+sharing, public Lambda resource-policy statements, EKS public endpoint CIDRs, IAM
+password policy, and stale IAM access-key deactivation. Terraform playbooks cover
+S3 hardening, private VPC creation, restricted replacement security groups, and
+private RDS networking. EKS endpoint restriction waits for asynchronous
+`UpdateClusterConfig` and invalidates the proposal if `endpointPrivateAccess` or
+`publicAccessCidrs` drifted after review.
 
 
 ## Reviewed actions, retries and destroy plans
@@ -1127,6 +1153,8 @@ in [docs/sandbox-acceptance.md](sandbox-acceptance.md).
 | SQLite `executions`, `action_events`, `action_locks`, `action_requests`, `scans`, `finding_states` | `app_data/aca.sqlite3` (`0600`) | Reviewed proposals, approval digests, actor/identity attribution, target locks, scan coverage records, operator finding acknowledgements/suppressions | High (audit evidence; no AWS/LLM secrets) | **Permanently retained** by automated maintenance; never pruned. |
 | SQLite `jobs`, `job_requests` | `app_data/aca.sqlite3` (`0600`) | Durable job status, timeline events, idempotency hashes, and result blobs (scans, costs, LLM output) | High (read-only results may hold AWS inventory/LLM text) | Terminal read-only `result` blobs scrubbed after `ACA_JOB_RETENTION_DAYS` (default `7`) or above `ACA_MAX_STORED_JOBS` (default `200`). Action/evidence/active jobs permanently preserved. |
 | SQLite `sessions`, `login_attempts` | `app_data/aca.sqlite3` (`0600`) | SHA-256 session token hashes, CSRF tokens, operator login rate-limit windows | High (auth state) | Expired rows deleted on login and during periodic retention pruning. |
+| SQLite `users`, `audit_events`, `oidc_states` | `app_data/aca.sqlite3` (`0600`) | Local/OIDC identities, role-scoped auth audit events, single-use OIDC login state | High (auth state) | Users and audit events permanently retained; expired OIDC states consumed/removed on use. |
+| SQLite `aws_accounts`, `scheduled_jobs`, `notification_deliveries` | `app_data/aca.sqlite3` (`0600`) | Cross-account AssumeRole registry (`ExternalId` stored, never listed), opt-in read-only schedules, webhook delivery records | High (account onboarding; webhook secrets stay in env) | Permanently retained; `ExternalId` is revealed once on create/rotate. |
 | Knowledge base vector store | `chroma_data` (`0700` / `10001:10001`) | Seeded security guidelines and operator-uploaded PDF/text chunks + replacement journal | Medium (operator documents) | Operator-managed via RAG add/replace/delete tools. |
 | Terraform workspaces | `terraform_workdirs` (`0700` / `10001:10001`) | Generated `main.tf`, override JSON, `.terraform.lock.hcl`, saved `tfplan` / `destroy_*.tfplan`, local state, generated `.pem` keys | Critical (Terraform state & private SSH keys) | Retained for plan/apply/destroy integrity; never auto-deleted. |
 | Runner control ledger | `runner_control` (`0700` / `10001:10001`) | Per-workspace `meta.json` (`0600`): plan manifests, owned resource IDs, one-shot dispatch & outcome ledger | High (anti-replay & reconciliation evidence) | **Permanently retained**; never pruned. |
