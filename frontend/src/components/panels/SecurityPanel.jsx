@@ -8,6 +8,11 @@ import {
   findingComplianceBadges,
 } from '../../utils/compliance'
 import { buildExpiryTimestamp } from '../../api/findings'
+import {
+  downloadComplianceAuditReport,
+  downloadFindingsCsv,
+  downloadSarifReport,
+} from '../../api/reports'
 import DarkTooltip from '../ui/DarkTooltip'
 
 import ActionReview from '../ui/ActionReview'
@@ -47,6 +52,8 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
   const [expandedFramework, setExpandedFramework] = useState('')
   const [stateForm, setStateForm] = useState(null) // { findingId, mode: 'acknowledged'|'suppressed', reason, expiryDays }
   const [stateSaving, setStateSaving] = useState({})
+  const [exporting, setExporting] = useState('')
+  const [exportErr, setExportErr] = useState('')
 
   const complianceFrameworks = useMemo(() => complianceFrameworksView(data), [data])
 
@@ -97,6 +104,28 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
     }
   }
 
+  const handleExport = async (kind) => {
+    const scanId = data?.scan_id
+    if (!scanId) {
+      setExportErr('Run a scan before exporting audit reports.')
+      return
+    }
+    const accountId = data?.aws_identity?.account_id || ''
+    const region = data?.aws_identity?.region || ''
+    setExporting(kind)
+    setExportErr('')
+    try {
+      if (kind === 'sarif') await downloadSarifReport({ scanId, accountId, region })
+      else if (kind === 'csv') await downloadFindingsCsv({ scanId, accountId, region })
+      else if (kind === 'compliance-json') await downloadComplianceAuditReport({ scanId, accountId, region, format: 'json' })
+      else if (kind === 'compliance-md') await downloadComplianceAuditReport({ scanId, accountId, region, format: 'markdown' })
+    } catch (error) {
+      setExportErr(error?.message || 'Unable to export audit report.')
+    } finally {
+      setExporting('')
+    }
+  }
+
   const handleRestoreActive = async (finding) => {
     if (!onUpdateFindingState) return
     setStateSaving((s) => ({ ...s, [finding.finding_id]: true }))
@@ -141,6 +170,22 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
               {showSuppressed ? `Hide suppressed (${suppressedCount})` : `Show suppressed (${suppressedCount})`}
             </button>
           )}
+          {data?.scan_id && (
+            <>
+              <button className="aca-btn-ghost small" type="button" disabled={Boolean(exporting)} onClick={() => handleExport('sarif')}>
+                {exporting === 'sarif' ? 'Exporting…' : 'SARIF'}
+              </button>
+              <button className="aca-btn-ghost small" type="button" disabled={Boolean(exporting)} onClick={() => handleExport('csv')}>
+                {exporting === 'csv' ? 'Exporting…' : 'CSV'}
+              </button>
+              <button className="aca-btn-ghost small" type="button" disabled={Boolean(exporting)} onClick={() => handleExport('compliance-json')}>
+                {exporting === 'compliance-json' ? 'Exporting…' : 'Audit JSON'}
+              </button>
+              <button className="aca-btn-ghost small" type="button" disabled={Boolean(exporting)} onClick={() => handleExport('compliance-md')}>
+                {exporting === 'compliance-md' ? 'Exporting…' : 'Audit MD'}
+              </button>
+            </>
+          )}
           <button className="aca-btn-primary" onClick={onScan} disabled={loading}>
             {loading ? 'Running…' : data ? 'Rescan' : 'Run Scan'}
           </button>
@@ -183,9 +228,10 @@ export default function SecurityPanel({ data, loading, onScan, onFix, onDirectFi
             </div>
 
             <ScanCoverage data={data} />
+            {exportErr && <div className="aca-summary" style={{ margin: 0, color: 'var(--error)' }}>{exportErr}</div>}
             {complianceFrameworks.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <div style={{ display: 'grid', gridTemplateColumns: `repeat(${complianceFrameworks.length}, 1fr)`, gap: 10 }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 }}>
                   {complianceFrameworks.map((fw) => {
                     const isFiltered = frameworkFilter === fw.frameworkId
                     const isExpanded = expandedFramework === fw.frameworkId

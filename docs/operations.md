@@ -106,7 +106,7 @@ uv pip check
 ```
 
 The default suite is selected by `backend/pytest.ini`. It tests security rules,
-scan coverage, Phase 3.1–6.2 scanners/playbooks/compliance/RBAC, mocked Ollama
+scan coverage, Phase 3.1–6.3 scanners/playbooks/compliance/RBAC/audit exports, mocked Ollama
 interactions, SQLite migration/recovery/concurrency, real HTTP/MCP routing with a
 stubbed knowledge base, filtered retrieval, replacement rollback, scoring and
 billing periods without an embedding download. Optional pinned-Chroma acceptance
@@ -322,7 +322,7 @@ remain supported as a bootstrap `admin` account, and can be paired with or repla
 SQLite-backed local PBKDF2 accounts and optional self-hosted OIDC/SSO login:
 
 - **Roles (`viewer` < `operator` < `approver` < `admin`):**
-  - `viewer`: read-only scans, findings, costs/budgets/idle signals, history, evidence reports, jobs, chat, and RAG queries.
+  - `viewer`: read-only scans, findings, costs/budgets/idle signals, history, evidence reports, SARIF/CSV/compliance audit exports, jobs, chat, and RAG queries.
   - `operator`: everything in `viewer`, plus creating remediation proposals and Terraform plans, managing finding states (`acknowledged`/`suppressed`), uploading/deleting Knowledge Base documents, verifying remediations, inspecting interrupted actions, and cancelling non-approved queued jobs.
   - `approver`: everything in `operator`, plus approving/rejecting mutations (`run_terraform_apply_mcp`, `agent_approve`), cancelling queued approved jobs before claim, reconciling interrupted actions (`reconcile_action`), and downloading generated `.pem` private keys.
   - `admin`: everything in `approver`, plus user/role management (`/auth/users`) and viewing role-scoped authentication/RBAC `audit_events` (`/auth/audit-events`).
@@ -1423,3 +1423,22 @@ Report guarantees:
 - Raw unflagged inventory, credentials/tokens, PEM keys, private IPv4/IPv6 addresses and
   non-public CIDRs, raw HCL, IAM principal ARNs, and raw background job/LLM blobs are
   excluded or redacted while preserving public `0.0.0.0/0` and `::/0` exposure evidence.
+
+## Audit and SIEM exports (Phase 6.3)
+
+Export persisted scan findings for GitHub Code Scanning, SIEMs, and auditors. All routes
+require authentication and `viewer` RBAC, honor exact `scan_id` / `account_id` / `region`
+scoping, and send `Cache-Control: no-store`.
+
+```bash
+curl -sf -H "Authorization: Bearer $ACA_MCP_TOKEN" \
+  "https://<domain>/reports/sarif?scan_id=<scan_id>&download=true" -o findings.sarif.json
+curl -sf -H "Authorization: Bearer $ACA_MCP_TOKEN" \
+  "https://<domain>/reports/findings.csv?scan_id=<scan_id>&download=true" -o findings.csv
+curl -sf -H "Authorization: Bearer $ACA_MCP_TOKEN" \
+  "https://<domain>/reports/compliance?scan_id=<scan_id>&format=markdown&download=true" -o compliance.md
+```
+
+The same exports are available through `export_findings_sarif`, `export_findings_csv`,
+and `export_compliance_audit_report`, and from the Security panel download buttons.
+Incomplete coverage keeps framework `pass_rate_pct` unset and never claims a clean account.

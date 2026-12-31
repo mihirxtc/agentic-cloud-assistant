@@ -984,9 +984,58 @@ async def agent_run(
 
 @mcp.tool()
 def get_compliance_mapping(framework: str = "") -> dict:
-    """Return the deterministic compliance control catalog (CIS AWS v3.0 / SOC 2) for all 28 built-in rules."""
+    """Return the deterministic compliance control catalog (CIS AWS v3.0 / SOC 2 / NIST 800-53 / PCI-DSS v4.0) for all 28 built-in rules."""
     from services.compliance import get_compliance_catalog
     return get_compliance_catalog(framework=framework)
+
+
+@mcp.tool()
+def export_findings_sarif(scan_id: str, account_id: str = "", region: str = "") -> dict:
+    """Export persisted scan findings as a redacted SARIF 2.1.0 log."""
+    from services.audit_export import export_sarif
+    return export_sarif(
+        get_execution_store(),
+        scan_id=scan_id,
+        account_id=account_id,
+        region=region,
+    )
+
+
+@mcp.tool()
+def export_findings_csv(scan_id: str, account_id: str = "", region: str = "") -> dict:
+    """Export persisted scan findings as formula-safe CSV."""
+    from services.audit_export import export_findings_csv as render_csv
+    csv_text = render_csv(
+        get_execution_store(),
+        scan_id=scan_id,
+        account_id=account_id,
+        region=region,
+    )
+    return {"scan_id": scan_id, "format": "csv", "csv": csv_text}
+
+
+@mcp.tool()
+def export_compliance_audit_report(
+    scan_id: str,
+    account_id: str = "",
+    region: str = "",
+    format: str = "json",
+) -> dict:
+    """Export a structured compliance audit report (JSON, Markdown, or CSV)."""
+    from services.audit_export import export_compliance_audit
+    fmt = (format or "json").strip().lower()
+    payload = export_compliance_audit(
+        get_execution_store(),
+        scan_id=scan_id,
+        account_id=account_id,
+        region=region,
+        format=fmt,
+    )
+    if fmt == "json":
+        return {"report": payload}
+    if fmt == "markdown":
+        return {"report_markdown": payload, "format": "markdown"}
+    return {"csv": payload, "format": "csv"}
 
 
 @mcp.tool()

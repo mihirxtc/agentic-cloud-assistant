@@ -143,7 +143,7 @@ def test_all_twenty_rules_mapped_to_compliance_controls():
     assert len(compliance.RULE_COMPLIANCE_MAP) == 28
 
     catalog = compliance.get_compliance_catalog()
-    assert set(catalog["frameworks"]) == {"CIS_AWS_3_0", "SOC2"}
+    assert set(catalog["frameworks"]) == {"CIS_AWS_3_0", "SOC2", "NIST_800_53", "PCI_DSS_4_0"}
     assert catalog["mapped_rule_count"] == 28
     for rule in RULE_WEIGHTS:
         controls = compliance.controls_for_rule(rule)
@@ -165,7 +165,10 @@ def test_all_twenty_rules_mapped_to_compliance_controls():
     assert versioning_map["CIS_AWS_3_0"] == ()
     assert versioning_map["SOC2"] == ("A1.2",)
     versioning_controls = compliance.controls_for_rule("S3_BUCKET_VERSIONING_DISABLED")
-    assert {(c["framework"], c["control_id"]) for c in versioning_controls} == {("SOC2", "A1.2")}
+    assert {(c["framework"], c["control_id"]) for c in versioning_controls} == {
+        ("SOC2", "A1.2"),
+        ("NIST_800_53", "CP-9"),
+    }
     cis_controls = {c["control_id"] for c in catalog["frameworks"]["CIS_AWS_3_0"]["controls"]}
     assert "2.1.2" not in cis_controls
 
@@ -188,7 +191,7 @@ def test_compliance_rollup_complete_partial_not_applicable_and_suppressed():
     vuln_res = assessment(vuln_scan)
     assert len(vuln_res["findings"]) == 1
     kms_finding = vuln_res["findings"][0]
-    assert {c["control_id"] for c in kms_finding["compliance"]} == {"3.6", "CC6.7"}
+    assert {c["control_id"] for c in kms_finding["compliance"]} == {"3.6", "CC6.7", "SC-12", "3.7.4"}
     cis_3_6 = next(c for c in vuln_res["compliance"]["frameworks"]["CIS_AWS_3_0"]["controls"] if c["control_id"] == "3.6")
     assert cis_3_6["status"] == "fail"
     assert kms_finding["finding_id"] in cis_3_6["active_finding_ids"]

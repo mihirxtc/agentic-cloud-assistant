@@ -1,19 +1,30 @@
 # Agentic Cloud Assistant — project status
 
-Updated: **30 December 2026** (UTC).
+Updated: **31 December 2026** (UTC).
 
-## Current position — 30 December 2026
+## Current position — 31 December 2026
 
-`main` at `4c5a550` includes Steps 1–9, P0.1/P0.2/P0.4, P1.1–P1.3, Phases 0–4, Phase 5.1–5.2, Phase 6.1–6.2, and the PR #26 / PR #27 review fixes.
+Phase 6.3 audit and SIEM exports are implemented on `cursor/phase-6-3-audit-exports-b637` on top of `main` `27b557d` (Steps 1–9, P0.1/P0.2/P0.4, P1.1–P1.3, Phases 0–4, Phase 5.1–5.2, Phase 6.1–6.2, and the PR #26 / PR #27 review fixes).
 
 - **Read-only scanners:** 13 AWS services (`ec2`, `s3`, `iam`, `security_groups`, `vpc`, `ebs`, `rds`, `cloudtrail`, `kms`, `lambda`, `eks`, `secrets_manager`, `guardduty`) and **28** deterministic rules in `RULE_WEIGHTS`.
-- **Compliance:** all 28 rules map to CIS AWS Foundations Benchmark v3.0 (17 controls) and/or SOC 2 (`CC6.1`, `CC6.2`, `CC6.3`, `CC6.6`, `CC6.7`, `CC7.1`, `CC7.2`, `A1.2`). `S3_BUCKET_VERSIONING_DISABLED` maps to SOC 2 `A1.2` only; CIS AWS v3.0.0 `2.1.2` is MFA Delete, not bucket versioning.
+- **Compliance:** all 28 rules map to CIS AWS Foundations Benchmark v3.0, SOC 2, NIST SP 800-53 Rev. 5 (`NIST_800_53`), and/or PCI-DSS v4.0 (`PCI_DSS_4_0`). `S3_BUCKET_VERSIONING_DISABLED` maps to SOC 2 `A1.2` and NIST `CP-9` only; CIS AWS v3.0.0 `2.1.2` is MFA Delete, not bucket versioning. Intentional PCI-DSS non-mappings are documented in `INTENTIONAL_NON_MAPPINGS`.
+- **Audit exports:** SARIF 2.1.0, formula-safe CSV, and structured compliance audit reports (JSON/Markdown/CSV) are available from `/reports/sarif`, `/reports/findings.csv`, `/reports/compliance`, matching MCP tools, and Security panel download buttons.
 - **Lambda Function URLs:** scanning and `verify_remediation` list every Function URL config, including aliases and versions, via `lambda:ListFunctionUrlConfigs`.
 - **Playbooks:** 13 deterministic playbooks, including the five Phase 6.2 direct-API playbooks. EKS public-endpoint restriction waits for asynchronous `UpdateClusterConfig`, invalidates on `endpointPrivateAccess` drift, and falls back to IPv4-only server `admin_cidrs`.
 - **IAM:** sandbox read-only policy includes `lambda:ListFunctionUrlConfigs` and omits `secretsmanager:GetSecretValue`. Optional playbook write actions are listed in `docs/sandbox-acceptance.md`.
-- **Tests:** `backend/pytest.ini` registers the Phase 5.1, 5.2, 6.1 and 6.2 suites in the default offline `python -m pytest` run. SQLite remains schema **v8**. MCP tools remain explicitly mapped in `TOOL_MIN_ROLE` (**54** tools).
-- **Remaining v1 gates:** live sandbox AWS acceptance (`P0.3`) and clean-host release rehearsal plus `v1.0.0` tagging (`P1.4`). Post-v1 backlog: Phase 5.3, 5.4 and 6.3.
-- **Docs sync verification (30 December 2026):** `cd backend && ../.venv/bin/python -m pytest -q` → **488 passed, 4 skipped**.
+- **Tests:** `backend/pytest.ini` registers the Phase 5.1, 5.2, 6.1, 6.2 and 6.3 suites in the default offline `python -m pytest` run. SQLite remains schema **v8**. MCP tools remain explicitly mapped in `TOOL_MIN_ROLE` (**57** tools).
+- **Remaining v1 gates:** live sandbox AWS acceptance (`P0.3`) and clean-host release rehearsal plus `v1.0.0` tagging (`P1.4`). Post-v1 backlog: Phase 5.3 and 5.4.
+- **Phase 6.3 verification (31 December 2026):** `cd backend && ../.venv/bin/python -m pytest -q` → **495 passed, 4 skipped**. Frontend `npm run lint && npm test && npm run build` passed (**55** tests).
+
+## Audit & SIEM Exports (SARIF / CSV / NIST 800-53 / PCI-DSS) (Phase 6.3) — 31 December 2026
+
+Implemented Phase 6.3 on branch `cursor/phase-6-3-audit-exports-b637` from `main` `27b557d`:
+
+- **NIST 800-53 Rev. 5 and PCI-DSS v4.0 mappings (`backend/services/compliance.py`):** extended `FRAMEWORKS`, `CONTROLS`, and `RULE_COMPLIANCE_MAP` for all 28 rules. Empty tuples remain intentional non-mappings (for example `S3_BUCKET_VERSIONING_DISABLED` is not mapped to PCI-DSS; `EBS_VOLUME_UNENCRYPTED` is not mapped to PCI 3.5.1 because ACA cannot prove a volume stores cardholder data). Incomplete-coverage guards are unchanged: `unknown` / `not_applicable` / `pass_rate_pct=null`.
+- **SARIF 2.1.0, CSV, and compliance audit exports (`backend/services/audit_export.py`):** deterministic SARIF with `$schema`, rule catalog, severity/level mapping, stable `finding_id` fingerprints, AWS account/region/resource locations, compliance tags, and SARIF suppressions for operator-suppressed findings. CSV exports neutralize formula injection. Compliance audit reports include framework pass/fail/unknown status, scan coverage, verified AWS identity, and active vs suppressed findings. Redaction reuses the evidence-report scrubber.
+- **HTTP, MCP, RBAC, and UI:** authenticated `viewer` routes under `/reports/...` with `Content-Type`, `Content-Disposition`, and `Cache-Control: no-store`; MCP tools `export_findings_sarif`, `export_findings_csv`, and `export_compliance_audit_report` registered in `TOOL_MIN_ROLE` and Swagger; `SecurityPanel.jsx` shows NIST/PCI rollups and download buttons.
+- **Tests:** `backend/tests/test_phase6_3_audit_exports.py` registered in `backend/pytest.ini`.
+- **Verification (31 December 2026):** backend **495 passed, 4 skipped**; frontend lint/test/build passed (**55** tests); `git diff --check` clean.
 
 ## Review fixes: Lambda alias Function URLs and CIS 2.1.2 mapping (PR #27) — 30 December 2026
 
