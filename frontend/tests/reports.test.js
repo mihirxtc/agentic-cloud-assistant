@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { buildEvidenceReportUrl, fetchEvidenceReport } from '../src/api/reports.js'
+import {
+  buildComplianceAuditUrl,
+  buildEvidenceReportUrl,
+  buildFindingsCsvUrl,
+  buildSarifReportUrl,
+  fetchEvidenceReport,
+} from '../src/api/reports.js'
 
 test('buildEvidenceReportUrl builds safe query parameters for markdown and json', () => {
   assert.equal(
@@ -34,6 +40,21 @@ test('fetchEvidenceReport returns content, sanitized filename, and mime type', a
   assert.equal(result.content, '# Report\n')
   assert.equal(result.filename, 'aca-evidence-exec_unsafe_id.md')
   assert.equal(result.mimeType, 'text/markdown;charset=utf-8')
+})
+
+test('audit export URLs scope SARIF, CSV, and compliance reports by scan identity', () => {
+  assert.equal(
+    buildSarifReportUrl({ scanId: 'scan_1', accountId: '111111111111', region: 'eu-west-1', download: true }),
+    '/reports/sarif?scan_id=scan_1&account_id=111111111111&region=eu-west-1&download=true',
+  )
+  assert.equal(
+    buildFindingsCsvUrl({ scanId: 'scan_1' }),
+    '/reports/findings.csv?scan_id=scan_1',
+  )
+  assert.equal(
+    buildComplianceAuditUrl({ scanId: 'scan_1', format: 'markdown', download: true }),
+    '/reports/compliance?scan_id=scan_1&download=true&format=markdown',
+  )
 })
 
 test('fetchEvidenceReport requires an ID and surfaces server error detail', async () => {

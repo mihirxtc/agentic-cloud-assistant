@@ -740,6 +740,131 @@ def create_app():
             headers=headers,
         )
 
+    def _export_scope(scan_id: str, account_id: str, region: str):
+        from services.audit_export import load_scoped_scan
+        try:
+            return load_scoped_scan(
+                store,
+                scan_id=scan_id,
+                account_id=account_id,
+                region=region,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error).strip("'\"")) from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+
+    def _download_headers(filename: str, download: bool) -> dict[str, str]:
+        headers = {'X-Content-Type-Options': 'nosniff'}
+        if download:
+            headers['Content-Disposition'] = f'attachment; filename="{filename}"'
+        return headers
+
+    @app.get('/reports/sarif', tags=['Reports'], summary='Export persisted scan findings as SARIF 2.1.0')
+    def export_sarif_report(
+        scan_id: str = '',
+        account_id: str = '',
+        region: str = '',
+        download: bool = False,
+    ):
+        from services.audit_export import build_sarif_report, build_scan_export_context, safe_export_filename
+
+        _require("viewer", "GET /reports/sarif")
+        _export_scope(scan_id, account_id, region)
+        try:
+            context = build_scan_export_context(
+                store,
+                scan_id=scan_id,
+                account_id=account_id,
+                region=region,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error).strip("'\"")) from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        filename = safe_export_filename(scan_id, "sarif.json")
+        return JSONResponse(
+            build_sarif_report(context),
+            media_type='application/sarif+json',
+            headers=_download_headers(filename, download),
+        )
+
+    @app.get('/reports/findings.csv', tags=['Reports'], summary='Export persisted scan findings as CSV')
+    def export_findings_csv_report(
+        scan_id: str = '',
+        account_id: str = '',
+        region: str = '',
+        download: bool = False,
+    ):
+        from services.audit_export import build_scan_export_context, render_findings_csv, safe_export_filename
+
+        _require("viewer", "GET /reports/findings.csv")
+        _export_scope(scan_id, account_id, region)
+        try:
+            context = build_scan_export_context(
+                store,
+                scan_id=scan_id,
+                account_id=account_id,
+                region=region,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error).strip("'\"")) from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        filename = safe_export_filename(scan_id, "csv")
+        return Response(
+            content=render_findings_csv(context),
+            media_type='text/csv; charset=utf-8',
+            headers=_download_headers(filename, download),
+        )
+
+    @app.get('/reports/compliance', tags=['Reports'], summary='Export a structured compliance audit report')
+    def export_compliance_audit_report(
+        scan_id: str = '',
+        account_id: str = '',
+        region: str = '',
+        format: str = 'json',
+        download: bool = False,
+    ):
+        from services.audit_export import (
+            build_compliance_audit_report,
+            build_scan_export_context,
+            render_compliance_csv,
+            render_compliance_markdown,
+            safe_export_filename,
+        )
+
+        _require("viewer", "GET /reports/compliance")
+        fmt = (format or 'json').strip().lower()
+        if fmt not in ('json', 'markdown', 'csv'):
+            raise HTTPException(status_code=400, detail="format must be 'json', 'markdown', or 'csv'")
+        _export_scope(scan_id, account_id, region)
+        try:
+            context = build_scan_export_context(
+                store,
+                scan_id=scan_id,
+                account_id=account_id,
+                region=region,
+            )
+        except KeyError as error:
+            raise HTTPException(status_code=404, detail=str(error).strip("'\"")) from None
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from None
+        report = build_compliance_audit_report(context)
+        headers = _download_headers(
+            safe_export_filename(scan_id, 'json' if fmt == 'json' else 'md' if fmt == 'markdown' else 'csv'),
+            download,
+        )
+        if fmt == 'json':
+            return JSONResponse(report, headers=headers)
+        if fmt == 'csv':
+            return Response(content=render_compliance_csv(report), media_type='text/csv; charset=utf-8', headers=headers)
+        return Response(
+            content=render_compliance_markdown(report),
+            media_type='text/markdown; charset=utf-8',
+            headers=headers,
+        )
+
     @app.get('/jobs', tags=['Jobs'])
     def list_jobs(limit: int = 50):
         from services.jobs import Jobs

@@ -1,4 +1,4 @@
-// Pure frontend helpers for Phase 5.2 compliance framework rollups and badges.
+// Pure frontend helpers for Phase 5.2 / 6.3 compliance framework rollups and badges.
 
 export function complianceFrameworksView(assessment) {
   const raw = assessment?.compliance?.frameworks
